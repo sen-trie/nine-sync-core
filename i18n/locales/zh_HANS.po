@@ -36,12 +36,12 @@ msgid "Camera and light could not be read"
 msgstr ""
 
 #. kind: label
-#: sync/analysis.py:103 sync/plan.py:63
+#: sync/analysis.py:103 sync/plan.py:64
 msgid "Camera"
 msgstr ""
 
 #. kind: label
-#: sync/analysis.py:103 sync/plan.py:64
+#: sync/analysis.py:103 sync/plan.py:65
 msgid "Light"
 msgstr ""
 
@@ -151,57 +151,57 @@ msgid "Running %s"
 msgstr ""
 
 #. kind: label
-#: sync/mmd_tools_link.py:80
+#: sync/mmd_tools_link.py:81
 msgid "mmd_tools is not installed or enabled"
 msgstr ""
 
 #. kind: label
-#: sync/mmd_tools_link.py:90
+#: sync/mmd_tools_link.py:91
 msgid "mmd_tools %s is too old; update it to %s or newer"
 msgstr ""
 
 #. kind: label
-#: sync/mmd_tools_link.py:97
+#: sync/mmd_tools_link.py:98
 msgid "mmd_tools has no usable module '%s' (%s); this version is not supported, use %s or newer"
 msgstr ""
 
 #. kind: label
-#: sync/mmd_tools_link.py:102
+#: sync/mmd_tools_link.py:103
 msgid "mmd_tools '%s' lacks %s; this version is not supported, use %s or newer"
 msgstr ""
 
 #. kind: label
-#: sync/plan.py:55
+#: sync/plan.py:56
 msgid "Create"
 msgstr ""
 
 #. kind: label
-#: sync/plan.py:56
+#: sync/plan.py:57
 msgid "Update"
 msgstr ""
 
 #. kind: label
-#: sync/plan.py:57
+#: sync/plan.py:58
 msgid "Skip (Unchanged)"
 msgstr ""
 
 #. kind: label
-#: sync/plan.py:58
+#: sync/plan.py:59
 msgid "Blocked"
 msgstr ""
 
 #. kind: label
-#: sync/plan.py:60
+#: sync/plan.py:61
 msgid "Motion"
 msgstr ""
 
 #. kind: label
-#: sync/plan.py:61
+#: sync/plan.py:62
 msgid "Shapekey"
 msgstr ""
 
 #. kind: label
-#: sync/plan.py:62 ui/properties.py:318
+#: sync/plan.py:63 ui/properties.py:318
 msgid "Visibility"
 msgstr ""
 

@@ -47,14 +47,14 @@ msgstr "カメラとライトを読み込めませんでした"
 
 # Machine-drafted pilot; needs review by a native speaker before the fuzzy flag is removed.
 #. kind: label
-#: sync/analysis.py:103 sync/plan.py:63
+#: sync/analysis.py:103 sync/plan.py:64
 #, fuzzy
 msgid "Camera"
 msgstr "カメラ"
 
 # Machine-drafted pilot; needs review by a native speaker before the fuzzy flag is removed.
 #. kind: label
-#: sync/analysis.py:103 sync/plan.py:64
+#: sync/analysis.py:103 sync/plan.py:65
 #, fuzzy
 msgid "Light"
 msgstr "ライト"
@@ -208,77 +208,77 @@ msgstr "%s を実行中"
 
 # Machine-drafted pilot; needs review by a native speaker before the fuzzy flag is removed.
 #. kind: label
-#: sync/mmd_tools_link.py:80
+#: sync/mmd_tools_link.py:81
 #, fuzzy
 msgid "mmd_tools is not installed or enabled"
 msgstr "mmd_toolsがインストールされていないか、有効になっていません"
 
 # Machine-drafted pilot; needs review by a native speaker before the fuzzy flag is removed.
 #. kind: label
-#: sync/mmd_tools_link.py:90
+#: sync/mmd_tools_link.py:91
 #, fuzzy
 msgid "mmd_tools %s is too old; update it to %s or newer"
 msgstr "mmd_tools %s は古すぎます。%s 以降に更新してください"
 
 # Machine-drafted pilot; needs review by a native speaker before the fuzzy flag is removed.
 #. kind: label
-#: sync/mmd_tools_link.py:97
+#: sync/mmd_tools_link.py:98
 #, fuzzy
 msgid "mmd_tools has no usable module '%s' (%s); this version is not supported, use %s or newer"
 msgstr "mmd_toolsに使用可能なモジュール '%s' がありません (%s)。このバージョンはサポートされていません。%s 以降を使用してください"
 
 # Machine-drafted pilot; needs review by a native speaker before the fuzzy flag is removed.
 #. kind: label
-#: sync/mmd_tools_link.py:102
+#: sync/mmd_tools_link.py:103
 #, fuzzy
 msgid "mmd_tools '%s' lacks %s; this version is not supported, use %s or newer"
 msgstr "mmd_tools の '%s' に %s がありません。このバージョンはサポートされていません。%s 以降を使用してください"
 
 # Machine-drafted pilot; needs review by a native speaker before the fuzzy flag is removed.
 #. kind: label
-#: sync/plan.py:55
+#: sync/plan.py:56
 #, fuzzy
 msgid "Create"
 msgstr "作成"
 
 # Machine-drafted pilot; needs review by a native speaker before the fuzzy flag is removed.
 #. kind: label
-#: sync/plan.py:56
+#: sync/plan.py:57
 #, fuzzy
 msgid "Update"
 msgstr "更新"
 
 # Machine-drafted pilot; needs review by a native speaker before the fuzzy flag is removed.
 #. kind: label
-#: sync/plan.py:57
+#: sync/plan.py:58
 #, fuzzy
 msgid "Skip (Unchanged)"
 msgstr "スキップ (変更なし)"
 
 # Machine-drafted pilot; needs review by a native speaker before the fuzzy flag is removed.
 #. kind: label
-#: sync/plan.py:58
+#: sync/plan.py:59
 #, fuzzy
 msgid "Blocked"
 msgstr "ブロック"
 
 # Machine-drafted pilot; needs review by a native speaker before the fuzzy flag is removed.
 #. kind: label
-#: sync/plan.py:60
+#: sync/plan.py:61
 #, fuzzy
 msgid "Motion"
 msgstr "モーション"
 
 # Machine-drafted pilot; needs review by a native speaker before the fuzzy flag is removed.
 #. kind: label
-#: sync/plan.py:61
+#: sync/plan.py:62
 #, fuzzy
 msgid "Shapekey"
 msgstr "シェイプキー"
 
 # Machine-drafted pilot; needs review by a native speaker before the fuzzy flag is removed.
 #. kind: label
-#: sync/plan.py:62 ui/properties.py:318
+#: sync/plan.py:63 ui/properties.py:318
 #, fuzzy
 msgid "Visibility"
 msgstr "表示"
