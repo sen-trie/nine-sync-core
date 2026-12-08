@@ -31,7 +31,7 @@ def retime_keys(keys, factor, hold_cuts=False):
     previous_new = None
     for index, key in enumerate(ordered):
         new = int(round(key.frame * factor))
-        if hold_cuts and is_cut(frames, index):
+        if hold_cuts and is_cut(frames, index) and frames[index - 1] >= 0:
             new = previous_new + 1
         scaled[new] = key._replace(frame=new)
         previous_new = new
@@ -45,7 +45,12 @@ def retime_project(project, factor):
     for model in project.models:
         model.bones = [retime_keys(keys, factor) for keys in model.bones]
         model.morphs = [retime_keys(keys, factor) for keys in model.morphs]
-        model.visibility = retime_keys(model.visibility, factor, True)
+        if getattr(model, "placement_keys", ()):
+            model.placement_keys = tuple(key._replace(frame=key.frame * factor)
+                                         for key in model.placement_keys)
+            model.visibility = retime_keys(model.visibility, factor)
+        else:
+            model.visibility = retime_keys(model.visibility, factor, True)
         model.ik_keys = retime_keys(model.ik_keys, factor, True)
         model.outside_keys = retime_keys(model.outside_keys, factor, True)
         model.last_frame = int(round(model.last_frame * factor))
@@ -55,6 +60,14 @@ def retime_project(project, factor):
             end=int(round(project.play_range.end * factor)),
         )
     project.camera_keys = retime_keys(project.camera_keys, factor, True)
+    focus = getattr(project, "focus_keys", None)
+    if focus:
+        project.focus_keys = [key._replace(transition=key.transition * factor)
+                              for key in retime_keys(focus, factor)]
+    extra_cameras = getattr(project, "extra_cameras", None)
+    if extra_cameras:
+        project.extra_cameras = [camera._replace(keys=retime_keys(camera.keys, factor, True))
+                                 for camera in extra_cameras]
     project.light_keys = retime_keys(project.light_keys, factor, True)
     for acc in project.accessories:
         acc.keys = retime_keys(acc.keys, factor)

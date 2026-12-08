@@ -1,8 +1,11 @@
 import hashlib
 import struct
 import types
+from functools import lru_cache
+from weakref import WeakKeyDictionary
 
-from ..pmm import OUTSIDE_FREE, REST_EPSILON, bone_track_moves, encode_name, outside_parent_keys
+from ..common.timing import count
+from ..pmm import MorphCurveKey, OUTSIDE_FREE, REST_EPSILON, bone_track_moves, encode_name, outside_parent_keys
 
 
 BONE_KEY = struct.Struct("<i3d4d")
@@ -36,7 +39,12 @@ def pack_bone_key(key):
 
 
 def pack_morph_key(key):
-    return MORPH_KEY.pack(key.frame, key.weight)
+    head = MORPH_KEY.pack(key.frame, key.weight)
+    if isinstance(key, MorphCurveKey):
+        if key.handles:
+            return head + b"\xffB" + struct.pack("<4d", *key.handles)
+        return head + b"\xffS"
+    return head
 
 
 def pack_visibility_key(key):
@@ -45,6 +53,7 @@ def pack_visibility_key(key):
 
 # Every camera field that reaches the rig or the follow constraints.
 def pack_camera_key(key):
+    fov_as_integer = round(key.fov)
     head = CAMERA_KEY.pack(
         key.frame,
         key.distance,
@@ -53,9 +62,21 @@ def pack_camera_key(key):
         key.parent_model,
         key.parent_bone,
         key.perspective,
-        key.fov,
+        fov_as_integer,
     )
-    return head + bytes(key.interpolation or b"")
+    exact_fov = struct.pack("<d", key.fov) if key.fov != fov_as_integer else b""
+    return head + bytes(key.interpolation or b"") + exact_fov
+
+
+def pack_focus_key(key):
+    manual = MORPH_KEY.pack(key.frame, key.distance)
+    if key.mode == "manual" and not key.transition:
+        return manual
+    return manual + struct.pack("<id", key.target, key.transition) + (key.mode + "\0" + key.bone).encode("ascii")
+
+
+def pack_aperture_key(key):
+    return MORPH_KEY.pack(key.frame, key.aperture)
 
 
 def pack_light_key(key):
@@ -126,15 +147,25 @@ def outside_fingerprint(model):
     found = outside_bindings(model)
     if not found:
         return ""
-    return digest_values(
+    digest = digest_values(
         [(model.bone_names[b] if 0 <= b < len(model.bone_names) else b, found[b]) for b in sorted(found)]
     )
+    if model.outside_model_ids:
+        # Refresh saved nanoem motion so the localized attachment names are resolved.
+        return digest_values(2, digest, sorted(model.outside_bones.items()), sorted(model.outside_model_ids.items()))
+    # Refresh clips baked before direct parent switches held the outgoing pose.
+    if any(a is not None and b is not None and a != b
+           for keys in found.values() for (_, a), (_, b) in zip(keys, keys[1:])):
+        return digest_values("stepped-parent-switch", digest)
+    return digest
 
 
 # The indices of the other models a model's bones are bound to at some frame. live, when
 # given, names the bones whose binding becomes a live constraint (live(model, bone)); they
 # are left out, since a constraint follows its parent whenever the parent syncs.
 def outside_parent_models(model, live=None):
+    if model.outside_model_ids:
+        return set()
     found = set()
     for bone, keys in outside_bindings(model).items():
         if live is not None and live(model, bone):
@@ -148,10 +179,34 @@ def outside_parent_models(model, live=None):
 # The bone fingerprint and per-track digests of a model, computed once per plan when memo
 # (keyed by model index) is given: a parent model's motion part and the models bound to
 # it read the same value. Callers copy the digest table before changing it.
+_bone_fingerprints = WeakKeyDictionary()
+
+
+def snapshot_fingerprint(model):
+    snapshot = getattr(model, "_bone_snapshot", None)
+    if (snapshot is None or snapshot.names != tuple(model.bone_names)
+            or len(snapshot.tracks) != len(model.bones)):
+        return fingerprint_and_digests(model.bone_names, model.bones, pack_bone_key)
+    # The cached parser copies the lists and shares immutable keys. Check key
+    # identity so edits and retiming bypass reuse, even when values compare equal
+    # (for example, changing +0.0 to -0.0 changes the canonical packed bytes).
+    for source, keys in zip(snapshot.tracks, model.bones):
+        if len(source) != len(keys) or any(old is not current for old, current in zip(source, keys)):
+            return fingerprint_and_digests(model.bone_names, model.bones, pack_bone_key)
+    result = _bone_fingerprints.get(snapshot)
+    if result is None:
+        result = fingerprint_and_digests(snapshot.names, snapshot.tracks, pack_bone_key)
+        _bone_fingerprints[snapshot] = result
+    else:
+        count("bone_fingerprints_reused")
+    digest, tracks = result
+    return digest, tracks.copy()
+
+
 def bone_fingerprint(model, memo=None):
     if memo is not None and model.index in memo:
         return memo[model.index]
-    value = fingerprint_and_digests(model.bone_names, model.bones, pack_bone_key)
+    value = snapshot_fingerprint(model)
     if memo is not None:
         memo[model.index] = value
     return value
@@ -160,7 +215,7 @@ def bone_fingerprint(model, memo=None):
 # Hash of the PMM motion of those other models (bone and IK tracks), "" when there are
 # none. Their pose decides where the bound bones are solved, so an edit to a parent
 # model's motion has to resync the bound model too.
-def outside_parent_motion(model, models, memo=None):
+def outside_parent_motion(model, models, memo=None, saved_poses=None):
     others = sorted(outside_parent_models(model))
     if not others:
         return ""
@@ -168,7 +223,14 @@ def outside_parent_motion(model, models, memo=None):
     parts = []
     for index in others:
         parent = by_index.get(index)
-        parts.append((index, None if parent is None else (bone_fingerprint(parent, memo)[0], ik_fingerprint(parent))))
+        motion = None
+        if parent is not None:
+            motion = (bone_fingerprint(parent, memo)[0], ik_fingerprint(parent))
+            if saved_poses is not None and parent.saved_bone_poses:
+                poses = saved_poses(parent)
+                if poses:
+                    motion += (sorted(poses.items()),)
+        parts.append((index, motion))
     return digest_values(parts)
 
 
@@ -205,7 +267,11 @@ def digest_values(*values):
 
 # Same rule as report_morphs: a morph counts once a key has a non-zero weight.
 def morph_track_moves(keys):
-    return any(abs(k.weight) > REST_EPSILON for k in keys)
+    return any(abs(k.weight) > REST_EPSILON for k in keys) or any(
+        isinstance(key, MorphCurveKey) and key.handles
+        and max(abs(key.handles[1]), abs(key.handles[3])) > REST_EPSILON
+        for key in keys
+    )
 
 
 # A display track only matters once it hides the model; PMM always stores a shown key at
@@ -244,6 +310,7 @@ def summarize_model(model):
 
 # The name mmd_tools will look up: a VMD holds 15 bytes of a bone name, so a longer
 # PMM name reaches the importer cut.
+@lru_cache(maxsize=4096)
 def vmd_bone_name(name):
     return encode_name(name).rstrip(b"\x00").decode("cp932", "replace")
 

@@ -10,6 +10,7 @@ from .pmm import (
     BoneKey,
     CAMERA_ADDITIONAL,
     CameraKey,
+    DEFAULT_BONE_INTERPOLATION,
     MorphKey,
     CAMERA_INITIAL,
     MORPH_ADDITIONAL,
@@ -23,10 +24,6 @@ from .pmm import (
 
 
 SELECTED_MODEL_OFFSET = 30 + 12 + 4 + 7
-
-
-# MMD's own default curve (20, 20, 107, 107) for each of X, Y, Z and rotation.
-DEFAULT_BONE_INTERPOLATION = bytes((20, 20, 107, 107) * 4)
 
 
 DEFAULT_CAMERA_INTERPOLATION = bytes((20, 20, 107, 107) * 6)
@@ -170,7 +167,7 @@ def write_camera_track(keys):
             key.parent_bone,
             key.interpolation,
             key.perspective,
-            key.fov,
+            round(key.fov),
             0,
         )
 

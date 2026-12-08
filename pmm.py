@@ -1,5 +1,7 @@
 import functools
+import math
 import struct
+from dataclasses import dataclass
 from typing import NamedTuple, Tuple
 
 from .common import (
@@ -44,6 +46,9 @@ CAMERA_STATE_SIZE = 37
 
 
 BONE_STATE_SIZE = 31
+BONE_STATE_TRANSFORM = struct.Struct("<7f3x")
+# MMD's default curve for each of X, Y, Z and rotation.
+DEFAULT_BONE_INTERPOLATION = bytes((20, 20, 107, 107) * 4)
 
 
 MORPH_STATE_SIZE = 4
@@ -94,6 +99,15 @@ class MorphKey(NamedTuple):
     weight: float
 
 
+class MorphCurveKey(NamedTuple):
+    frame: int
+    weight: float
+    interpolation: str
+    # Incoming Bézier handles. X is an interval fraction and Y is an offset
+    # from the respective endpoint, so scaling the time axis preserves shape.
+    handles: tuple = ()
+
+
 class CameraKey(NamedTuple):
     frame: int
     distance: float
@@ -103,7 +117,39 @@ class CameraKey(NamedTuple):
     parent_bone: int
     interpolation: bytes
     perspective: int
-    fov: int
+    fov: float
+
+
+class FocusKey(NamedTuple):
+    frame: int
+    distance: float
+    mode: str = "manual"
+    target: int = 0
+    bone: str = "head"
+    transition: float = 0
+    aperture: float = 1.0
+
+
+class StudioCamera(NamedTuple):
+    uid: int
+    name: str
+    visible: bool
+    keys: list
+
+
+class StudioScreenCamera(NamedTuple):
+    stage_uid: int
+    stage_id: str
+    screen_id: str
+    reference: str
+    camera_uid: int | None
+
+
+class StudioPlacementKey(NamedTuple):
+    frame: float
+    placement: tuple
+    parent: tuple | None
+    opacity: float = 1.0
 
 
 class LightKey(NamedTuple):
@@ -133,6 +179,12 @@ class OutsideKey(NamedTuple):
     parents: Tuple[Tuple[int, int], ...]
 
 
+@dataclass(frozen=True, eq=False, slots=True, weakref_slot=True)
+class BoneTrackSnapshot:
+    names: tuple[str, ...]
+    tracks: tuple[tuple[BoneKey, ...], ...]
+
+
 class PmmModel:
     __slots__ = (
         "index",
@@ -142,6 +194,10 @@ class PmmModel:
         "bone_names",
         "morph_names",
         "bones",
+        "_bone_snapshot",
+        "saved_bone_poses",
+        "gaze_source",
+        "signed_frames",
         "morphs",
         "visibility",
         "ik_keys",
@@ -150,9 +206,18 @@ class PmmModel:
         "outside_parents",
         "outside_keys",
         "outside_bones",
+        "outside_model_ids",
         "opaque",
         "frame_rows",
         "morph_panels",
+        "source_id",
+        "name_addressed",
+        "placement",
+        "placement_parent",
+        "placement_keys",
+        "has_motion_sidecar",
+        "studio_kind",
+        "studio_visible",
     )
 
     def __init__(self):
@@ -163,6 +228,10 @@ class PmmModel:
         self.bone_names = []
         self.morph_names = []
         self.bones = []
+        self._bone_snapshot = None
+        self.saved_bone_poses = {}
+        self.gaze_source = None
+        self.signed_frames = False
         self.morphs = []
         self.visibility = []
         self.ik_keys = []
@@ -171,9 +240,18 @@ class PmmModel:
         self.outside_parents = []
         self.outside_keys = []
         self.outside_bones = {}
+        self.outside_model_ids = {}
         self.opaque = None
         self.frame_rows = 2
         self.morph_panels = (-1, -1, -1, -1)
+        self.source_id = ""
+        self.name_addressed = False
+        self.placement = None
+        self.placement_parent = None
+        self.placement_keys = ()
+        self.has_motion_sidecar = False
+        self.studio_kind = ""
+        self.studio_visible = True
 
 
 class AccessoryKey(NamedTuple):
@@ -217,6 +295,9 @@ class PmmProject:
         "models",
         "selected_model",
         "camera_keys",
+        "focus_keys",
+        "extra_cameras",
+        "studio_screen_cameras",
         "light_keys",
         "scene_error",
         "accessories",
@@ -225,6 +306,13 @@ class PmmProject:
         "audio_path",
         "audio_error",
         "spans",
+        "producer",
+        "source_digest",
+        "dependencies",
+        "diagnostics",
+        "audio_offset",
+        "audio_volume",
+        "_path_alternatives",
     )
 
     def __init__(self):
@@ -237,10 +325,20 @@ class PmmProject:
         self.models = []
         self.selected_model = 0
         self.camera_keys = []
+        self.focus_keys = None
+        self.extra_cameras = None
+        self.studio_screen_cameras = ()
         self.light_keys = []
         self.scene_error = ""
         self.accessories = []
         self.accessory_error = ""
+        self.producer = ""
+        self.source_digest = ""
+        self.dependencies = ()
+        self.diagnostics = ()
+        self.audio_offset = None
+        self.audio_volume = None
+        self._path_alternatives = ()
 
 
 class Reader:
@@ -300,8 +398,14 @@ class Reader:
     def var_string(self):
         return decode_text(self.raw(self.u8()))
 
+    def model_names(self, count):
+        return [self.var_string() for _ in range(count)]
+
     def fixed_string(self, length):
         return decode_text(self.raw(length))
+
+    def reference_path(self, length, _key):
+        return self.fixed_string(length)
 
 
 def decode_text(raw):
@@ -503,12 +607,12 @@ def read_model(reader):
     model.index = reader.u8()
     model.name = reader.var_string()
     model.name_en = reader.var_string()
-    model.path = reader.fixed_string(PATH_LENGTH)
+    model.path = reader.reference_path(PATH_LENGTH, ("model", model.index))
     after_path = reader.raw(1)
     bone_count = reader.count()
-    model.bone_names = [reader.var_string() for _ in range(bone_count)]
+    model.bone_names = reader.model_names(bone_count)
     morph_count = reader.count()
-    model.morph_names = [reader.var_string() for _ in range(morph_count)]
+    model.morph_names = reader.model_names(morph_count)
     constraint_count = reader.count()
     model.constraints = [reader.i32() for _ in range(constraint_count)]
     outside_count = reader.count()
@@ -527,6 +631,14 @@ def read_model(reader):
         reader, constraint_count, outside_count
     )
     bone_state = reader.raw(bone_count * BONE_STATE_SIZE)
+    # Hidden FK bones can retain their saved pose throughout native playback.
+    # The trailing three editor flags do not affect that pose.
+    for index, values in enumerate(BONE_STATE_TRANSFORM.iter_unpack(bone_state)):
+        if values[:3] == (0, 0, 0) and values[3:6] == (0, 0, 0) and abs(values[6]) == 1:
+            continue
+        if not all(map(math.isfinite, values)) or not any(values[3:]):
+            continue
+        model.saved_bone_poses[index] = BoneKey(0, values[:3], values[3:], DEFAULT_BONE_INTERPOLATION)
     morph_state = reader.raw(morph_count * MORPH_STATE_SIZE)
     constraint_state = reader.raw(constraint_count)
     reader.skip(outside_count * OUTSIDE_PARENT_STATE_SIZE)
@@ -594,7 +706,7 @@ def read_accessories(reader):
                 % (position, acc.index, acc.name)
             )
         seen.add(acc.index)
-        acc.path = reader.fixed_string(ACCESSORY_PATH_LENGTH)
+        acc.path = reader.reference_path(ACCESSORY_PATH_LENGTH, ("accessory", acc.index))
         acc.draw_order = reader.u8()
         acc.keys = read_accessory_keys(reader)
         state = reader.raw(ACCESSORY_STATE_SIZE)
@@ -615,20 +727,24 @@ def read_play_range(block):
 def read_audio(reader):
     play_range = read_play_range(reader.raw(AUDIO_STATE_SIZE))
     enabled = reader.u8() != 0
-    path = reader.fixed_string(AUDIO_PATH_LENGTH)
+    path = reader.reference_path(AUDIO_PATH_LENGTH, ("audio", 0))
     if path and not path.lower().endswith(AUDIO_EXTENSIONS):
         return play_range, False, ""
     return play_range, enabled, path
 
 
 def parse_pmm(data):
-    project = PmmProject()
-    project.version = read_version(data)
-    if project.version != 2:
+    version = read_version(data)
+    if version != 2:
         raise PmmError(
-            "unsupported PMM version %d (only PMM v2 is supported)" % project.version
+            "unsupported PMM version %d (only PMM v2 is supported)" % version
         )
-    reader = Reader(data)
+    return parse_v2_body(Reader(data), version)
+
+
+def parse_v2_body(reader, version):
+    project = PmmProject()
+    project.version = version
     reader.skip(30 + 12 + 4 + 7)
     project.selected_model = reader.u8()
     model_count = reader.u8()
@@ -670,16 +786,20 @@ def copy_project(project):
     for name in PmmProject.__slots__:
         setattr(out, name, getattr(project, name))
     out.camera_keys = list(project.camera_keys)
+    out.focus_keys = None if project.focus_keys is None else list(project.focus_keys)
+    if project.extra_cameras is not None:
+        out.extra_cameras = [camera._replace(keys=list(camera.keys)) for camera in project.extra_cameras]
     out.light_keys = list(project.light_keys)
     out.models = []
     for model in project.models:
         twin = PmmModel()
         for name in PmmModel.__slots__:
             value = getattr(model, name)
-            setattr(twin, name, list(value) if isinstance(value, list) else value)
-        twin.bones = [list(keys) for keys in model.bones]
-        twin.morphs = [list(keys) for keys in model.morphs]
-        twin.opaque = dict(model.opaque) if model.opaque is not None else None
+            if name in ("bones", "morphs"):
+                value = [list(keys) for keys in value]
+            elif isinstance(value, (list, dict)):
+                value = value.copy()
+            setattr(twin, name, value)
         out.models.append(twin)
     out.accessories = []
     for acc in project.accessories:
@@ -778,18 +898,20 @@ def bone_track_moves(keys):
 
 # aliases maps a bone index to the name its track carries in the VMD, for bones whose own
 # name the VMD cannot hold; the importer is given the same names to find them by.
-def build_vmd(model, morph_map=None, bones=True, morphs=True, aliases=None):
+def build_vmd(model, morph_map=None, bones=True, morphs=True, aliases=None, omit_bones=(), frame_offset=0):
     chunks = [struct.pack("<30s20s", VMD_SIGNATURE, encode_name(model.name, 20))]
     bone_frames = []
     tracks = list(zip(model.bone_names, model.bones)) if bones else []
     aliases = aliases or {}
     for index, (name, keys) in enumerate(tracks):
+        if index in omit_bones:
+            continue
         packed_name = encode_name(aliases.get(index, name))
         for key in keys:
             bone_frames.append(
                 BONE_FRAME.pack(
                     packed_name,
-                    key.frame,
+                    key.frame + frame_offset,
                     *key.location,
                     *key.rotation,
                     interpolation_to_vmd(key.interpolation),
@@ -801,7 +923,7 @@ def build_vmd(model, morph_map=None, bones=True, morphs=True, aliases=None):
     for name, keys in zip(model.morph_names, model.morphs) if morphs else ():
         packed_name = encode_name(morph_map.get(name, name) if morph_map else name)
         for key in keys:
-            morph_frames.append(MORPH_FRAME.pack(packed_name, key.frame, key.weight))
+            morph_frames.append(MORPH_FRAME.pack(packed_name, key.frame + frame_offset, key.weight))
     chunks.append(struct.pack("<I", len(morph_frames)))
     chunks.extend(morph_frames)
     chunks.append(struct.pack("<IIII", 0, 0, 0, 0))
@@ -855,7 +977,7 @@ def bound_look_at(key):
     return (key.look_at[0], key.look_at[1], 0.0)
 
 
-def build_scene_vmd(camera_keys):
+def build_scene_vmd(camera_keys, frame_offset=0):
     chunks = [
         struct.pack("<30s20s", VMD_SIGNATURE, encode_name("scene", 20)),
         struct.pack("<II", 0, 0),
@@ -864,12 +986,12 @@ def build_scene_vmd(camera_keys):
     for key in camera_keys:
         chunks.append(
             CAMERA_FRAME.pack(
-                key.frame,
+                key.frame + frame_offset,
                 key.distance,
                 *bound_look_at(key),
                 *key.angle,
                 camera_interpolation_to_vmd(key.interpolation),
-                max(0, key.fov),
+                max(0, round(key.fov)),
                 1 if key.perspective else 0,
             )
         )
@@ -886,6 +1008,10 @@ def read_vmd(data):
         raise PmmError("not a VMD file")
     reader = Reader(data)
     reader.skip(30 + 20)
+    return read_vmd_tracks(reader)
+
+
+def read_vmd_tracks(reader, *, optional_camera=False):
     bones = {}
     for _ in range(reader.count()):
         v = reader.unpack(BONE_FRAME)
@@ -897,6 +1023,8 @@ def read_vmd(data):
         v = reader.unpack(MORPH_FRAME)
         morphs.setdefault(v[0], []).append(MorphKey(v[1], v[2]))
     cameras = []
+    if optional_camera and reader.pos == len(reader.data):
+        return bones, morphs, cameras
     for _ in range(reader.count()):
         v = reader.unpack(CAMERA_FRAME)
         cameras.append(

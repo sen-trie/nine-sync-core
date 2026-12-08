@@ -7,7 +7,7 @@ import tomllib
 from support import REPO, Checks, fx_folder
 
 
-TOP_LEVEL = ("hooks", "pmm", "pmm_writer", "x_writer")
+TOP_LEVEL = ("hooks", "pmm", "pmm_writer", "project_readers", "x_writer")
 FORBIDDEN_IMPORTS = ("ninesync_fx", "xfile", "fx", "mme")
 # Layer of each module group, then the layers it may import from.
 ALLOWED = {
@@ -21,7 +21,7 @@ ALLOWED = {
 
 
 def sources():
-    skipped = ("__pycache__", ".git", ".github", "debug-src", "docs", "tests", "src")
+    skipped = ("__pycache__", ".git", ".github", "debug-src", "docs", "tests", "src", "tools")
     for folder, dirs, files in os.walk(REPO):
         dirs[:] = [d for d in dirs if d not in skipped]
         for name in files:
