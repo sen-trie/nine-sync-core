@@ -1,4 +1,3 @@
-import bisect
 import math
 
 from mathutils import Quaternion, Vector
@@ -6,34 +5,14 @@ from mathutils import Quaternion, Vector
 from ..common.animation import create_fcurve, find_fcurve, rewrite_fcurve
 from ..common.logger import log
 from .leg_ik import keep_continuous, slerp_free
-from .motion import digest_values
+from .morph_keys import WeightTrack, has_morph_curve
+from .motion import digest_values, morph_track_moves, pack_morph_key
 
 
 # MMD's bone morphs (a wing flap, a finger curl) move bones by an offset times the
 # morph's weight, on top of the keyed pose. mmd_tools only plays vertex, material and UV
 # morphs from a VMD; a bone morph needs an assembled model, so the importer skips it and
 # the bones stay at their keys. These functions bake the offsets into the bone keys.
-
-
-# Morph weights of one PMM track at a frame: linear between keys and held beyond the
-# first and last, the way MMD plays them.
-class WeightTrack:
-    def __init__(self, keys):
-        self.keys = sorted(keys, key=lambda k: k.frame)
-        self.frames = [k.frame for k in self.keys]
-
-    def at(self, frame):
-        keys = self.keys
-        index = bisect.bisect_right(self.frames, frame) - 1
-        if index < 0:
-            return keys[0].weight
-        if index + 1 >= len(keys):
-            return keys[-1].weight
-        prev, nxt = keys[index], keys[index + 1]
-        span = nxt.frame - prev.frame
-        if span <= 0:
-            return nxt.weight
-        return prev.weight + (nxt.weight - prev.weight) * ((frame - prev.frame) / span)
 
 
 # The bone morphs of the target that the PMM animates with a non-zero weight:
@@ -46,7 +25,7 @@ def animated_bone_morphs(root, model):
     tracks = dict(zip(model.morph_names, model.morphs))
     for morph in root.mmd_root.bone_morphs:
         keys = tracks.get(morph.name)
-        if not keys or not any(abs(k.weight) > 1e-6 for k in keys):
+        if not morph_track_moves(keys or ()):
             continue
         offsets = [
             (data.bone, Vector(data.location), Quaternion(data.rotation))
@@ -70,7 +49,8 @@ def bone_morph_fingerprint(root, model):
             (
                 name,
                 [(b, tuple(round(v, 6) for v in loc), tuple(round(v, 6) for v in rot)) for b, loc, rot in offsets],
-                [(k.frame, round(k.weight, 6)) for k in track.keys],
+                [pack_morph_key(k) for k in track.keys] if has_morph_curve(track.keys)
+                else [(k.frame, round(k.weight, 6)) for k in track.keys],
             )
         )
     return digest_values(parts)

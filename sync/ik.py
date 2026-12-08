@@ -1,6 +1,25 @@
 from ..common.animation import find_fcurve
+from ..common.constants import TWIST_AIM
 from ..common.logger import log
 from .motion import ik_switches, table_aliases, track_bone
+from .rigging.twist_ik import aim_driver
+
+
+def chain_links(bone, constraint):
+    tip = bone if constraint.use_tail else bone.parent
+    if tip is None:
+        return []
+    return [tip, *tip.parent_recursive][:constraint.chain_count]
+
+
+def driven_ik_links(armature, controls):
+    return {
+        link
+        for bone in armature.pose.bones
+        for constraint in bone.constraints
+        if constraint.type == "IK" and constraint.target == armature and constraint.subtarget in controls
+        for link in chain_links(bone, constraint)
+    }
 
 
 # IK bone name -> the constraints its switch turns on and off, chosen as mmd_tools' own
@@ -14,10 +33,11 @@ def ik_switch_table(armature):
                 continue
             found = table.setdefault(constraint.subtarget, [])
             found.append(constraint)
-            chain = bone if constraint.use_tail else bone.parent
-            if chain is None:
-                continue
-            for link in ([chain] + list(chain.parent_recursive))[: constraint.chain_count]:
+            aim = bone.constraints.get(TWIST_AIM)
+            if (aim is not None and aim.type == "DAMPED_TRACK" and aim.target == constraint.target
+                    and aim.subtarget == constraint.subtarget and aim_driver(aim) is None):
+                found.append(aim)
+            for link in chain_links(bone, constraint):
                 limit = next(
                     (c for c in link.constraints if c.type == "LIMIT_ROTATION" and not c.mute),
                     None,
@@ -45,7 +65,7 @@ def apply_ik_keys(armature, model, table):
     anim = armature.animation_data
     driven = {fc.data_path for fc in anim.drivers} if anim is not None else set()
     constraints = ik_switch_table(armature)
-    aliases = table_aliases(table)
+    aliases = {} if getattr(model, "name_addressed", False) else table_aliases(table)
     keyed = 0
     for index, bone_index in enumerate(model.constraints):
         if not 0 <= bone_index < len(model.bone_names):

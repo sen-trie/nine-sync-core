@@ -1,4 +1,5 @@
 from ..common.logger import log
+from .motion import morph_track_moves
 
 
 # mmd_tools' per-type morph lists on a root.
@@ -64,9 +65,9 @@ def report_morphs(model, resolved, available):
     animated = [
         n
         for n, keys in zip(model.morph_names, model.morphs)
-        if any(abs(k.weight) > 1e-6 for k in keys)
+        if morph_track_moves(keys)
     ]
-    log.info("morphs with non-zero keys: %d %s", len(animated), animated[:20])
+    log.info("animated morphs: %d %s", len(animated), animated[:20])
     renamed = [(n, resolved[n]) for n in animated if n in resolved and resolved[n] != n]
     if renamed:
         log.info("morph name remap: %s", renamed)

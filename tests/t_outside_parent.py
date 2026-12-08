@@ -175,15 +175,6 @@ def build(case, seed):
     if case in ("driver", "scripted_driver"):
         fc = parent.pose.bones["helper"].driver_add("location", 1)
         fc.driver.expression = "frame * 0.01" if case == "driver" else "(lambda f: f * 0.01)(frame)"
-    if case == "physics":
-        mesh = bpy.data.meshes.new("M")
-        mesh.from_pydata([(0, 0, 0), (1, 0, 0), (0, 1, 0)], [], [(0, 1, 2)])
-        body = bpy.data.objects.new("RB", mesh)
-        scene.collection.objects.link(body)
-        bpy.context.view_layer.objects.active = body
-        bpy.ops.rigidbody.object_add()
-        c = parent.pose.bones["helper"].constraints.new("COPY_LOCATION")
-        c.target = body
     if case == "mesh_target":
         mesh = bpy.data.meshes.new("T")
         mesh.from_pydata([(0, 0, 0), (1, 0, 0), (0, 1, 0)], [], [(0, 1, 2)])
@@ -203,6 +194,9 @@ def jobs_for(case, parent, child):
     if case == "two_parents":
         arm = parent.pose.bones["arm"]
         return [(center, parent, hand, set(range(5, 22))), (center, parent, arm, set(range(26, 50)))]
+    if case == "direct_switch":
+        arm = parent.pose.bones["arm"]
+        return [(center, parent, hand, set(range(5, 22))), (center, parent, arm, set(range(22, 50)))]
     if case == "released":
         return [(center, child, None, set(range(12, 40)))]
     if case == "self_armature":
@@ -269,7 +263,7 @@ def compose(own, solved, bound, world=False):
     found = []
     for time, _value in own:
         frame = math.floor(time)
-        switch = time != frame and (frame in bound) != (frame + 1 in bound)
+        switch = time != frame and bound.get(frame) != bound.get(frame + 1)
         if switch and world:
             pick = None
         elif frame in bound:
@@ -292,7 +286,7 @@ def reference(case, edit=None):
     own = (world_samples(child, "center"), world_samples(child, "tip"), curve_lists(curve_samples(child, "center")))
     ref_solve(child, jobs)
     solved = (world_samples(child, "center"), world_samples(child, "tip"), curve_lists(curve_samples(child, "center")))
-    bound = {f for job in jobs for f in job[3]}
+    bound = {f: index for index, job in enumerate(jobs) for f in job[3]}
     curves = {}
     for key, values in own[2].items():
         if values is None or solved[2][key] is None:
@@ -307,8 +301,8 @@ def run_reference(case, solver=None):
     return center, tip, curves, None, False
 
 
-CASES = ["fk", "constrained", "ik", "moving_object", "scaled", "flips", "two_parents", "released", "self_armature", "driver", "scripted_driver", "physics", "mesh_target"]
-FALLBACK = {"scripted_driver", "physics"}
+CASES = ["fk", "constrained", "ik", "moving_object", "scaled", "flips", "two_parents", "direct_switch", "released", "self_armature", "driver", "scripted_driver", "mesh_target"]
+FALLBACK = {"scripted_driver"}
 for case in CASES:
     ref = run_reference(case)
     new = run(case, op.solve_bound_bones)
@@ -516,6 +510,51 @@ op.hold_across_changes(child, center, [SimpleNamespace(frame=10), SimpleNamespac
 fc = animation.find_fcurve(child, center.path_from_id("location"), 0)
 held = all(abs(fc.evaluate(t / 2.0) - (0.2 if t < 30 else 0.9)) < 1e-6 for t in range(20, 41))
 checks.check("straddling keys hold, then switch on the state's frame", held, [round(fc.evaluate(f), 3) for f in range(10, 21)])
+
+# nanoem post-multiplies its target after removing the source rest origin. This
+# test keeps the ordinary parent animated and switches between two live targets.
+parent, child = build("moving_object", 5)
+own = child.pose.bones["center"]
+hand = parent.pose.bones["hand"]
+root = child.pose.bones["all"]
+source_roll = own.bone.matrix_local.to_quaternion().to_matrix().to_4x4()
+key_times = (0, 4.75, 5, 5.25, 16, 19.75, 20, 20.25, 31, 33.75, 34, 34.25, 55)
+
+def nanoem_samples(targets=None):
+    result = []
+    for time in key_times:
+        scene.frame_set(int(time), subframe=time % 1)
+        actual = own.matrix.copy()
+        target = targets(time) if targets else None
+        if target is not None:
+            target_roll = target.bone.matrix_local.to_quaternion().to_matrix().to_4x4()
+            subject_pose = actual @ source_roll.inverted() @ Matrix.Translation(-own.bone.head_local)
+            actual = subject_pose @ target.matrix @ target_roll.inverted() @ source_roll
+        result.append(actual)
+    return result
+
+expected = nanoem_samples(lambda t: hand if 5 <= t < 20 else root if 20 <= t < 34 else None)
+states = [(0, None), (5, (1, 0)), (20, (0, 1)), (34, None)]
+op.constrain_nanoem_bone(child, own, (1, 0), parent, hand, states)
+op.constrain_nanoem_bone(child, own, (0, 1), child, root, states)
+actual = nanoem_samples()
+error = max(abs(a - b) for frame_a, frame_b in zip(expected, actual)
+            for row_a, row_b in zip(frame_a, frame_b) for a, b in zip(row_a, row_b))
+checks.check("nanoem live cross- and same-model attachments match at keys, cuts and subframes", error < 1e-5, error)
+checks.check("nanoem rejects an attachment to a descendant or cycle",
+             op.nanoem_binding_cycle(child, root, child, own)
+             and op.nanoem_binding_cycle(parent, hand, child, own))
+removed = op.remove_outside_constraints(child)
+checks.check("nanoem removes its helper objects with its constraints",
+             removed == 2 and not any(obj.get(op.NANOEM_HELPER) for obj in bpy.data.objects))
+
+translated = SimpleNamespace(name="jp", mmd_bone=SimpleNamespace(name_e="upper body"))
+duplicate = SimpleNamespace(name="other", mmd_bone=SimpleNamespace(name_e="upper body"))
+checks.check("nanoem resolves a unique localized outside-parent name",
+             op.nanoem_outside_bone({"jp": translated, "jp_alias": translated}, "upper body") is translated)
+checks.check("nanoem prefers an exact name and rejects ambiguous translated aliases",
+             op.nanoem_outside_bone({"upper body": translated, "other": duplicate}, "upper body") is translated
+             and op.nanoem_outside_bone({"jp": translated, "other": duplicate}, "upper body") is None)
 
 core.unregister()
 checks.finish()

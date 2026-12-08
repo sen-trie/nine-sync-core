@@ -10,6 +10,7 @@ from ..common.constants import (
     UV_SLIDER_LIMIT,
 )
 from ..common.logger import log
+from .motion import morph_track_moves
 from .morphs import expand_group_morph, group_morph_table, uv_morph_table
 
 
@@ -237,7 +238,7 @@ def touched_material_indices(table, vertex_ids, vertex_count):
 def uv_leaf_names(model, resolved, groups, uv_morphs):
     leaves = []
     for name, mkeys in zip(model.morph_names, model.morphs):
-        if not any(abs(k.weight) > 1e-6 for k in mkeys):
+        if not morph_track_moves(mkeys):
             continue
         target = resolved.get(name)
         if target is None:

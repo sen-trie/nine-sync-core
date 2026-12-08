@@ -1,11 +1,15 @@
 import bisect
 import math
+from functools import lru_cache
+from struct import Struct
+from typing import NamedTuple
 
 from mathutils import Matrix, Quaternion, Vector
 
-from ..common.animation import create_fcurve, find_fcurve, rewrite_fcurve
+from ..common.animation import create_fcurve, find_fcurve, frame_runs, replace_baked_keys, rewrite_fcurve
 from ..common.logger import log
 from ..pmm import curve_values
+from .rigging.leg_ik_native import path_transform, solve_batch, transform_point
 from .motion import ik_switches, table_aliases, track_bone
 
 
@@ -21,6 +25,10 @@ IK_STEP_LIMIT = 2.0
 # Past this many passes a leg that has not closed on its target never will.
 IK_ITERATIONS_MAX = 255
 
+# The matrix, pivot and authored pose components are single precision. Pack
+# their exact bits for the solver cache, including signed zero.
+KNEE_INPUT = Struct("<45f")
+
 
 def swapped(vector):
     return Vector((vector.x, vector.z, vector.y))
@@ -28,10 +36,21 @@ def swapped(vector):
 
 # MMD's bezier of one interpolation curve: the eased share of the way (0-1) at time t,
 # found by bisection on the curve's x.
+@lru_cache(maxsize=128)
+def bezier_x_partitions(x1, x2):
+    # The first six bisections always visit this fixed grid. Reuse its X values
+    # across times and curves that share the same two X handles.
+    samples = (step / 64 for step in range(1, 64))
+    return tuple(3 * (1 - s) ** 2 * s * x1 + 3 * (1 - s) * s * s * x2 + s ** 3 for s in samples)
+
+
+# A full Shuffle dance A foot-IK fit uses 8,335 distinct samples.
+@lru_cache(maxsize=16384)
 def bezier_ease(x1, y1, x2, y2, t):
     x1, y1, x2, y2 = (v / 127.0 for v in curve_values(x1, y1, x2, y2))
-    low, high = 0.0, 1.0
-    for _ in range(24):
+    interval = bisect.bisect_left(bezier_x_partitions(x1, x2), t)
+    low, high = interval / 64, (interval + 1) / 64
+    for _ in range(18):
         s = (low + high) / 2.0
         x = 3 * (1 - s) ** 2 * s * x1 + 3 * (1 - s) * s * s * x2 + s ** 3
         if x < t:
@@ -86,58 +105,123 @@ class KeyTrack:
         return loc * self.scale, slerp_free(qa, qb, bezier_ease(*curve[12:16], t))
 
 
+class BonePath(NamedTuple):
+    bones: tuple
+    rest_offsets: tuple
+    rest_heads: tuple
+
+
 def bone_path(pose_bone):
-    path = []
+    bones = []
     while pose_bone is not None:
-        path.append(pose_bone)
+        bones.append(pose_bone)
         pose_bone = pose_bone.parent
-    return path[::-1]
+    bones.reverse()
+    heads = [swapped(bone.bone.head_local) for bone in bones]
+    offsets = heads[:1] + [head - parent for parent, head in zip(heads, heads[1:])]
+    return BonePath(tuple(bones), tuple(offsets), tuple(tuple(head) for head in heads))
 
 
-# A bone's own local move at a frame: its keyed location and rotation plus MMD's append
-# (付与) transform, which hands on a share of another bone's move (the waist-cancel and
-# twist bones of standard rigs). The source's own append counts too; IK results do not.
-def bone_local(bone, tracks, frame, depth=0):
-    track = tracks.get(bone.name)
-    loc, quat = track.at(frame) if track is not None else (Vector(), Quaternion())
+def append_transform(bone):
     mmd = getattr(bone, "mmd_bone", None)
-    if mmd is not None and depth < 8 and (mmd.has_additional_rotation or mmd.has_additional_location):
+    if mmd is not None and (mmd.has_additional_rotation or mmd.has_additional_location):
         source = bone.id_data.pose.bones.get(mmd.additional_transform_bone)
         if source is not None and source is not bone:
-            source_loc, source_quat = bone_local(source, tracks, frame, depth + 1)
-            share = mmd.additional_transform_influence
-            if mmd.has_additional_rotation:
+            return source, mmd.additional_transform_influence, mmd.has_additional_rotation, mmd.has_additional_location
+    return None
+
+
+class LocalPoseSampler:
+    """Reuse source bone samples across IK paths during one bake."""
+
+    def __init__(self, tracks):
+        self.tracks = tracks
+        self.bindings = {}
+        self.samples = {}
+        self.frame = None
+
+    def at(self, bone, frame):
+        if self.frame != frame:
+            self.frame = frame
+            self.samples.clear()
+        return self.sample(bone, 0)
+
+    def sample(self, bone, depth):
+        key = (bone, depth)
+        if key in self.samples:
+            return self.samples[key]
+        if bone not in self.bindings:
+            self.bindings[bone] = self.tracks.get(bone.name), append_transform(bone)
+        track, append = self.bindings[bone]
+        loc, quat = track.at(self.frame) if track is not None else (Vector(), Quaternion())
+        # Include source append transforms up to the same depth as the native
+        # sampler. Depth is part of the cache key for recursive grant chains.
+        if append is not None and depth < 8:
+            source, share, rotation, location = append
+            source_loc, source_quat = self.sample(source, depth + 1)
+            if rotation:
                 quat = quat @ slerp_free(Quaternion(), source_quat, share)
-            if mmd.has_additional_location:
+            if location:
                 loc = loc + source_loc * share
-    return loc, quat
+        self.samples[key] = loc, quat
+        return loc, quat
+
+
+def bone_local(bone, tracks, frame):
+    return LocalPoseSampler(tracks).at(bone, frame)
 
 
 # World position and rotation of the last bone of a chain, in MMD's axes, from the PMM
 # tracks (bones the PMM has no track for stay at rest).
-def chain_pose(path, tracks, frame):
+def chain_pose(path, tracks, frame, sampler=None):
+    if sampler is None:
+        sampler = LocalPoseSampler(tracks)
     pos = Vector()
     rot = Quaternion()
-    parent_rest = None
     before = rot
-    for bone in path:
-        rest = swapped(bone.bone.head_local)
-        loc, quat = bone_local(bone, tracks, frame)
-        if parent_rest is None:
-            pos = rest + loc
+    for index, (bone, offset) in enumerate(zip(path.bones, path.rest_offsets)):
+        loc, quat = sampler.at(bone, frame)
+        if index == 0:
+            pos = offset + loc
         else:
-            pos = pos + rot @ (rest - parent_rest) + rot @ loc
+            pos = pos + rot @ offset + rot @ loc
         before = rot
         rot = rot @ quat
-        parent_rest = rest
     return pos, rot, before
 
 
-# One leg: the thigh and knee that a two-bone IK constraint drives towards an IK bone,
-# with the knee a hinge about its X axis. Blender's solver and MMD's reach the same ankle
-# position but not always the same knee, and Blender's does not keep a pose it is handed
-# (see silence_constraint). Running MMD's loop (see solve) and baking its result as FK,
-# with the constraints off over those frames, matches MMD's legs where Blender's does not.
+class LegPose(NamedTuple):
+    hip: Vector
+    thigh: Quaternion
+    thigh_world: Quaternion
+    bend: float
+    thigh_vector: Vector
+    shin_vector: Vector
+
+
+@lru_cache(maxsize=32768)
+def solve_knee(iterations, limits, inputs):
+    return solve_batch(iterations, limits, (inputs,))[0]
+
+
+class KneeSample(NamedTuple):
+    inputs: bytes
+    hip: Vector
+    parent_rotation: Quaternion
+    thigh_vector: Vector
+    shin_vector: Vector
+
+    def pose(self, rotation, bend):
+        thigh = Quaternion(rotation)
+        return LegPose(self.hip, thigh, self.parent_rotation @ thigh, bend, self.thigh_vector, self.shin_vector)
+
+
+def sample_path(bones, sampler, frame):
+    return tuple((tuple(location), tuple(rotation))
+                 for bone in bones for location, rotation in (sampler.at(bone, frame),))
+
+
+# Bake the knee and thigh as FK so Blender's live IK cannot choose a different bend.
 class LegChain:
     def __init__(self, thigh, knee, ik_bone, switch_index, knee_range, ankle=None, toe_bone=None, iterations=IK_ITERATIONS, step_limit=IK_STEP_LIMIT):
         self.iterations = iterations
@@ -149,107 +233,95 @@ class LegChain:
         self.knee = knee
         self.ik_bone = ik_bone
         self.switch_index = switch_index
+        self.foot_constraint = None
+        self.toe_constraint = None
+        self.toe_switch_index = None
         self.knee_range = knee_range
         self.thigh_path = bone_path(thigh)
         self.ik_path = bone_path(ik_bone)
         self.thigh_vector = swapped(knee.bone.head_local - thigh.bone.head_local)
         self.shin_vector = swapped(knee.bone.tail_local - knee.bone.head_local)
+        tips = [child for child in knee.children if (child.bone.head_local - knee.bone.tail_local).length < 1e-4]
+        self.foot_bone = ankle if ankle in tips else tips[0] if len(tips) == 1 else None
 
     def bones(self):
-        return [self.thigh_path, self.ik_path]
+        paths = [self.thigh_path.bones, [self.knee], self.ik_path.bones]
+        if self.foot_bone is not None and self.foot_bone != self.ankle:
+            paths.append([self.foot_bone])
+        if self.toe_path is not None:
+            paths.extend(([self.ankle], self.toe_path.bones))
+        return paths
 
-    # MMD's own IK loop, run on the two leg bones: the knee turns about X only and takes
-    # its angle from the plane, the thigh swings the shortest way, knee first, each
-    # step capped, until the ankle stops getting closer to the IK bone. It starts from
-    # the keyed FK pose, which is why the knee lands where it does. A leg stretched past
-    # its reach ends with the knee on whichever side that path leaves it.
-    def solve(self, tracks, frame):
-        hip, thigh_keyed, parent_rot = chain_pose(self.thigh_path, tracks, frame)
-        target = chain_pose(self.ik_path, tracks, frame)[0]
-        thigh = parent_rot.inverted() @ thigh_keyed
-        knee_track = tracks.get(self.knee.name)
-        knee = knee_track.at(frame)[1] if knee_track is not None else Quaternion()
-        low, high = self.knee_range
-        angle = 0.0
-        best = None
-        saved = None
+    def solve(self, tracks, frame, sampler=None):
+        if sampler is None:
+            sampler = LocalPoseSampler(tracks)
+        sample = self.sample(tracks, frame, sampler)
+        return sample.pose(*solve_knee(*self.solve_limits(), sample.inputs))
 
-        def reach(thigh, knee):
-            thigh_world = parent_rot @ thigh
-            knee_world = thigh_world @ knee
-            knee_pos = hip + thigh_world @ self.thigh_vector
-            return knee_pos, thigh_world, knee_world, knee_pos + knee_world @ self.shin_vector
+    def solve_limits(self):
+        # MMD raises the minimum pass count for small step limits.
+        iterations = max(self.iterations, min(360, int(4 * math.pi / self.step_limit)))
+        return iterations, (*self.knee_range, self.step_limit)
 
-        for iteration in range(self.iterations):
-            for link in ("knee", "thigh"):
-                knee_pos, thigh_world, knee_world, ankle = reach(thigh, knee)
-                if link == "knee":
-                    to_ankle = knee_world.inverted() @ (ankle - knee_pos)
-                    to_target = knee_world.inverted() @ (target - knee_pos)
-                else:
-                    to_ankle = thigh_world.inverted() @ (ankle - hip)
-                    to_target = thigh_world.inverted() @ (target - hip)
-                if to_ankle.length < 1e-9 or to_target.length < 1e-9:
-                    continue
-                to_ankle.normalize()
-                to_target.normalize()
-                step = math.acos(max(-1.0, min(1.0, to_ankle.dot(to_target))))
-                if step < 1e-5:
-                    continue
-                step = min(step, self.step_limit)
-                if link == "thigh":
-                    turn = to_ankle.cross(to_target)
-                    if turn.length > 1e-12:
-                        thigh = thigh @ Quaternion(turn.normalized(), step)
-                    continue
-                plus = (Quaternion(KNEE_AXIS, step) @ to_ankle).dot(to_target)
-                minus = (Quaternion(KNEE_AXIS, -step) @ to_ankle).dot(to_target)
-                wanted = angle + (step if plus > minus else -step)
-                if iteration == 0 and not low <= wanted <= high:
-                    # The first pass flips a bend that points the wrong way instead of
-                    # clamping it.
-                    if low < -wanted < high:
-                        wanted = -wanted
-                    else:
-                        middle = (low + high) / 2.0
-                        if abs(middle - wanted) > abs(middle + wanted):
-                            wanted = -wanted
-                angle = max(low, min(high, wanted))
-                knee = Quaternion(KNEE_AXIS, angle)
-            gap = (target - reach(thigh, knee)[3]).length
-            if best is None or gap < best:
-                best = gap
-                saved = (thigh.copy(), angle)
-            if gap < 1e-5:
-                break
-        # CCD does not close the gap every pass (a capped first step can overshoot), so all
-        # passes run and the closest one is kept; stopping at the first pass that got no
-        # closer left a leg folded 5 units from its target.
-        thigh, angle = saved
-        return thigh, angle
+    def sample(self, tracks, frame, sampler):
+        thigh_path = self.thigh_path
+        target_path = self.ik_path
+        parent = path_transform(thigh_path.rest_heads[:-1],
+                                sample_path(thigh_path.bones[:-1], sampler, frame))
+        target_matrix = path_transform(target_path.rest_heads, sample_path(target_path.bones, sampler, frame))
+        target = transform_point(target_path.rest_heads[-1], target_matrix)
+        thigh_pivot = thigh_path.rest_heads[-1]
+        knee_pivot = swapped(self.knee.bone.head_local)
+        foot = self.ankle if self.ankle is not None else self.foot_bone
+        foot_pivot = swapped(foot.bone.head_local if foot is not None else self.knee.bone.tail_local)
+        thigh_location, thigh_rotation = sampler.at(self.thigh, frame)
+        knee_location, knee_rotation = sampler.at(self.knee, frame)
+        foot_location, foot_rotation = sampler.at(foot, frame) if foot is not None else (Vector(), Quaternion())
+        inputs = KNEE_INPUT.pack(*parent, *target, *thigh_pivot, *knee_pivot, *foot_pivot,
+                                 *thigh_location, *knee_location, *foot_location,
+                                 *thigh_rotation, *knee_rotation, *foot_rotation)
+        hip, _, parent_rotation = chain_pose(thigh_path, tracks, frame, sampler)
+        return KneeSample(inputs, hip, parent_rotation, self.thigh_vector + knee_location,
+                          self.shin_vector + foot_location)
+
+    def solve_frames(self, tracks, frames, sampler):
+        samples = {}
+        for frame in frames:
+            try:
+                samples[frame] = self.sample(tracks, frame, sampler)
+            except (ValueError, ArithmeticError) as error:
+                log.warning("leg IK: frame %s of '%s' left as keyed (%s)", frame, self.thigh.name, error)
+        if not samples:
+            return {}
+        poses = solve_batch(*self.solve_limits(), tuple(sample.inputs for sample in samples.values()))
+        return {frame: sample.pose(*pose) for (frame, sample), pose in zip(samples.items(), poses)}
 
     # The ankle's rotation relative to the knee once the thigh and knee are solved: MMD's
     # one-link toe IK turns the keyed ankle the shortest way so its tip meets the toe IK
     # bone.
-    def solve_ankle(self, tracks, frame, thigh_world, bend):
-        hip, _rot, _parent = chain_pose(self.thigh_path, tracks, frame)
-        knee_world = thigh_world @ Quaternion(KNEE_AXIS, bend)
-        ankle_pos = hip + thigh_world @ self.thigh_vector + knee_world @ self.shin_vector
+    def solve_ankle(self, tracks, frame, pose, sampler=None):
+        knee_world = pose.thigh_world @ Quaternion(KNEE_AXIS, pose.bend)
+        ankle_pos = pose.hip + pose.thigh_world @ pose.thigh_vector + knee_world @ pose.shin_vector
         track = tracks.get(self.ankle.name)
         keyed = track.at(frame)[1] if track is not None else Quaternion()
         fk_world = knee_world @ keyed
-        target, _rot, _parent = chain_pose(self.toe_path, tracks, frame)
+        target, _rot, _parent = chain_pose(self.toe_path, tracks, frame, sampler)
         want = target - ankle_pos
         if want.length < 1e-9:
             return keyed
         swing = (fk_world @ self.toe_vector).normalized().rotation_difference(want.normalized())
         return knee_world.inverted() @ (swing @ fk_world)
 
-# A rotation in MMD's axes as the rotation_quaternion of a pose bone: the same crossing
-# mmd_tools makes when it imports a VMD, through the bone's rest orientation.
-def basis_quaternion(bone, local):
+def rotation_basis(bone):
     rest = bone.bone.matrix_local.to_3x3()
-    return (rest.inverted() @ SWAP @ local.to_matrix() @ SWAP @ rest).to_quaternion()
+    return rest.inverted() @ SWAP, rest
+
+
+# Convert from MMD axes through the pose bone's rest orientation, as MMD Tools
+# does when importing a VMD.
+def basis_quaternion(basis, local):
+    inverse, rest = basis
+    return (inverse @ local.to_matrix() @ SWAP @ rest).to_quaternion()
 
 
 def knee_limits(knee):
@@ -292,13 +364,16 @@ def ik_parameters(armature, knee, ik_bone, constraint):
 def find_leg_chains(armature, model, table):
     chains = []
     aliases = table_aliases(table)
+    controls = {}
     for index, bone_index in enumerate(model.constraints):
         if not 0 <= bone_index < len(model.bone_names):
             continue
         name = model.bone_names[bone_index]
         ik_bone = track_bone(table, bone_index, name, aliases)
-        if ik_bone is None:
-            continue
+        if ik_bone is not None:
+            controls[ik_bone.name] = index
+    for control, index in controls.items():
+        ik_bone = armature.pose.bones[control]
         for knee in armature.pose.bones:
             for constraint in knee.constraints:
                 if constraint.type != "IK" or constraint.subtarget != ik_bone.name:
@@ -312,13 +387,17 @@ def find_leg_chains(armature, model, table):
                 ankle = toe_bone = toe_ik = None
                 for child in knee.children:
                     for sub in child.constraints:
-                        if sub.type == "IK" and sub.chain_count == 1 and sub.use_tail and sub.subtarget:
+                        if (sub.type == "IK" and sub.chain_count == 1 and sub.use_tail
+                                and sub.subtarget in controls):
                             toe_bone = armature.pose.bones.get(sub.subtarget)
                             ankle = child if toe_bone is not None else None
                             toe_ik = sub if toe_bone is not None else None
                 iterations, step_limit = ik_parameters(armature, knee, ik_bone, constraint)
                 chain = LegChain(knee.parent, knee, ik_bone, index, limits, ankle, toe_bone, iterations, step_limit)
-                chain.ik_constraints = [c for c in (constraint, toe_ik) if c is not None]
+                chain.foot_constraint = constraint
+                if toe_ik is not None:
+                    chain.toe_constraint = toe_ik
+                    chain.toe_switch_index = controls[toe_ik.subtarget]
                 chains.append(chain)
     return chains
 
@@ -329,33 +408,35 @@ def find_leg_chains(armature, model, table):
 # ankle already on the target (measured on a pose with the foot far behind: leg overlap
 # with MMD 0.57-0.80 with the constraint live, 0.90-0.96 with it off). The baked FK keys
 # carry the whole pose, so the IK bone stays where the PMM put it but no longer pulls.
-def silence_constraint(armature, constraint, first, last):
+def silence_constraint(armature, constraint, first, last, *, hold_after=False):
     path = constraint.path_from_id("influence")
     curve = find_fcurve(armature, path, 0)
     before = constraint.influence
-    kept = []
-    if curve is not None:
-        kept = [(p.co[0], p.co[1]) for p in curve.keyframe_points]
-        before_value = curve.evaluate(first - 1)
-        after_value = curve.evaluate(last + 1)
-    else:
-        before_value = after_value = before
-    # The value around the solved span is restored with a key either side, but never one
-    # before frame 0: that would stretch the action's range and shift its NLA strip.
-    pre = [(first - 1, before_value)] if first - 1 >= 0 and before_value != 0.0 else []
-    post = [(last + 1, after_value)] if after_value != 0.0 else []
-    outside_before = [(f, v) for f, v in kept if f < first - 1]
-    outside_after = [(f, v) for f, v in kept if f > last + 1]
-    pairs = outside_before + pre + [(first, 0.0), (last, 0.0)] + post + outside_after
-    frames = [f for f, _v in pairs]
-    values = [v for _f, v in pairs]
+    end = last + 1
+    original = {p.co[0]: p.co[1] for p in curve.keyframe_points} if curve is not None else {}
+    kept = {frame: value for frame, value in original.items() if frame < first or frame >= end}
+    action = armature.animation_data.action if armature.animation_data is not None else None
+    start = action.frame_range[0] if action is not None else first
+    if start < first and not any(frame < first for frame in kept):
+        # The original influence was held before its first key. Restore that
+        # value inside the action's range, including signed source frames.
+        initial = curve.evaluate(start) if curve is not None else before
+        if initial != 0.0:
+            kept[start] = initial
+    if not hold_after:
+        after = curve.evaluate(end) if curve is not None else before
+        if after != 0.0:
+            kept[end] = after
+    kept[first] = kept[last] = 0.0
+    frames = sorted(kept)
     if curve is None:
         constraint.influence = 0.0
         armature.keyframe_insert(data_path=path, frame=first)
+        constraint.influence = before
         curve = find_fcurve(armature, path, 0)
         if curve is None:
             return
-    rewrite_fcurve(curve, frames, values, "BREAKDOWN")
+    rewrite_fcurve(curve, frames, [kept[frame] for frame in frames], "BREAKDOWN")
     for point in curve.keyframe_points:
         point.interpolation = "CONSTANT"
     curve.update()
@@ -399,11 +480,15 @@ def keep_continuous(quats, start=None):
     return out
 
 
+def keyed_rotation(curves, frame):
+    return Quaternion([curve.evaluate(frame) for curve in curves])
+
+
 # Solves every leg IK of the PMM the way MMD does and writes the thigh and knee as FK
 # keys on the armature's active action, one per frame, so Blender's IK solver finds
 # the pose already there. Frames where the PMM switches the IK off keep the keyed FK
 # pose. Returns how many chains were written.
-def solve_leg_ik(armature, model, table, scale):
+def solve_leg_ik(armature, model, table, scale, omit_bones=()):
     chains = find_leg_chains(armature, model, table)
     if not chains:
         log.info("leg IK: no two-bone knee chain found on '%s'", armature.name)
@@ -411,15 +496,22 @@ def solve_leg_ik(armature, model, table, scale):
     tracks = {}
     aliases = table_aliases(table)
     for index, name in enumerate(model.bone_names):
+        if index in omit_bones:
+            continue
         bone = track_bone(table, index, name, aliases)
         if bone is not None and bone.name not in tracks:
             tracks[bone.name] = KeyTrack(model.bones[index], scale)
     switches = ik_switches(model)
+    sampler = LocalPoseSampler(tracks)
+    motion_end = max((track.frames[-1] for track in tracks.values() if track.frames), default=0)
     written = 0
     for chain in chains:
-        frames = [f for path in chain.bones() for bone in path if bone.name in tracks for f in tracks[bone.name].frames]
         points = switches.get(chain.switch_index, [])
-        frames += [f for f, _state in points]
+        if points and not any(state for _, state in points):
+            continue
+        frames = [f for path in chain.bones() for bone in path if bone.name in tracks for f in tracks[bone.name].frames]
+        toe_points = switches.get(chain.toe_switch_index, [])
+        frames.extend(f for at in (points, toe_points) for f, _state in at)
         if not frames:
             continue
         first, last = int(math.floor(min(frames))), int(math.ceil(max(frames)))
@@ -429,49 +521,77 @@ def solve_leg_ik(armature, model, table, scale):
             log.warning("leg IK: could not reach the curves of '%s'", chain.thigh.name)
             continue
         ankle_curves = channel_curves(armature, chain.ankle) if chain.ankle is not None else None
-        pairs = [(chain.thigh, thigh_curves), (chain.knee, knee_curves)]
-        if ankle_curves is not None:
-            pairs.append((chain.ankle, ankle_curves))
-        keyed = {}
-        for bone, curves in pairs:
-            keyed[bone.name] = [Quaternion([c.evaluate(f) for c in curves]) for f in range(first, last + 1)]
+        thigh_basis = rotation_basis(chain.thigh)
+        knee_basis = rotation_basis(chain.knee)
+        ankle_rest_basis = rotation_basis(chain.ankle) if ankle_curves is not None else None
         solved_thigh = []
         solved_knee = []
         solved_ankle = []
-        for offset, frame in enumerate(range(first, last + 1)):
-            if not ik_is_on(points, frame):
-                solved_thigh.append(keyed[chain.thigh.name][offset])
-                solved_knee.append(keyed[chain.knee.name][offset])
-                if ankle_curves is not None:
-                    solved_ankle.append(keyed[chain.ankle.name][offset])
-                continue
-            try:
-                local, bend = chain.solve(tracks, frame)
-                ankle_basis = None
-                if ankle_curves is not None:
-                    thigh_world = chain_pose(chain.thigh_path, tracks, frame)[2] @ local
-                    ankle_basis = basis_quaternion(chain.ankle, chain.solve_ankle(tracks, frame, thigh_world, bend))
-            except (ValueError, ZeroDivisionError, ArithmeticError) as error:
-                # One bad frame keeps its keyed pose rather than losing the whole leg.
-                log.warning("leg IK: frame %d of '%s' left as keyed (%s)", frame, chain.thigh.name, error)
-                solved_thigh.append(keyed[chain.thigh.name][offset])
-                solved_knee.append(keyed[chain.knee.name][offset])
-                if ankle_curves is not None:
-                    solved_ankle.append(keyed[chain.ankle.name][offset])
-                continue
-            solved_thigh.append(basis_quaternion(chain.thigh, local))
-            solved_knee.append(basis_quaternion(chain.knee, Quaternion((1.0, 0.0, 0.0), bend)))
-            if ankle_curves is not None:
-                solved_ankle.append(ankle_basis)
-        outputs = [(thigh_curves, solved_thigh), (knee_curves, solved_knee)]
+        baked_toe_frames = []
+        final_foot_baked = False
+        foot_cuts = {at for at, _state in points[1:] if first < at <= last}
+        toe_cuts = {at for at, _state in toe_points[1:] if first < at <= last} if ankle_curves else set()
+        # Stay clear of Blender's near-key replacement tolerance. Sample the old
+        # side of the cut there so motion can continue up to the switch.
+        hold_times = {cut: cut - 0.02 for cut in foot_cuts | toe_cuts}
+        foot_holds = {hold_times[cut] for cut in foot_cuts}
+        ankle_holds = set()
         if ankle_curves is not None:
-            outputs.append((ankle_curves, solved_ankle))
-        for curves, quats in outputs:
+            for cut, before in hold_times.items():
+                was_baked = ik_is_on(points, before) and ik_is_on(toe_points, before)
+                will_bake = ik_is_on(points, cut) and ik_is_on(toe_points, cut)
+                if was_baked != will_bake:
+                    ankle_holds.add(before)
+        holds = foot_holds | ankle_holds
+        bake_frames = range(first, last + 1)
+        if holds:
+            bake_frames = sorted(set(bake_frames) | holds)
+        poses = chain.solve_frames(tracks, (frame for frame in bake_frames if ik_is_on(points, frame)), sampler)
+        for frame in bake_frames:
+            pose = poses.get(frame)
+            if pose is not None:
+                try:
+                    if ankle_curves is not None:
+                        if ik_is_on(toe_points, frame):
+                            ankle = chain.solve_ankle(tracks, frame, pose, sampler)
+                            ankle_basis = basis_quaternion(ankle_rest_basis, ankle)
+                            if frame not in holds:
+                                baked_toe_frames.append(frame)
+                        else:
+                            ankle_basis = keyed_rotation(ankle_curves, frame)
+                except (ValueError, ArithmeticError) as error:
+                    # Keep the keyed pose on a frame that cannot be solved.
+                    log.warning("leg IK: frame %d of '%s' left as keyed (%s)", frame, chain.thigh.name, error)
+                else:
+                    solved_thigh.append(basis_quaternion(thigh_basis, pose.thigh))
+                    solved_knee.append(basis_quaternion(knee_basis, Quaternion(KNEE_AXIS, pose.bend)))
+                    if frame == last:
+                        final_foot_baked = True
+                    if ankle_curves is not None:
+                        solved_ankle.append(ankle_basis)
+                    continue
+            solved_thigh.append(keyed_rotation(thigh_curves, frame))
+            solved_knee.append(keyed_rotation(knee_curves, frame))
+            if ankle_curves is not None:
+                solved_ankle.append(keyed_rotation(ankle_curves, frame))
+        outputs = [(thigh_curves, solved_thigh, foot_holds), (knee_curves, solved_knee, foot_holds)]
+        if ankle_curves is not None:
+            outputs.append((ankle_curves, solved_ankle, ankle_holds))
+        for curves, quats, curve_holds in outputs:
             quats = keep_continuous(quats)
             for component, curve in enumerate(curves):
-                rewrite_fcurve(curve, list(range(first, last + 1)), [q[component] for q in quats], "BREAKDOWN")
-        for constraint in getattr(chain, "ik_constraints", ()):
-            silence_constraint(armature, constraint, first, last)
+                replace_baked_keys(curve, bake_frames, [q[component] for q in quats], curve_holds,
+                                   preserve_insert_defaults=True)
+        # The model can keep playing after its final leg key. Hold the solved FK
+        # pose without adding a live IK key at the start of that authored hold.
+        has_tail = motion_end > last
+        if chain.foot_constraint is not None:
+            silence_constraint(armature, chain.foot_constraint, first, last,
+                               hold_after=has_tail and final_foot_baked)
+        # Toe IK stays live when foot IK is off and the bake uses keyed FK.
+        for start, end in frame_runs(baked_toe_frames):
+            silence_constraint(armature, chain.toe_constraint, start, end,
+                               hold_after=has_tail and end == last)
         written += 1
         log.info(
             "leg IK: '%s' and '%s' solved for frames %d-%d",

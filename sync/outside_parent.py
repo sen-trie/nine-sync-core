@@ -3,17 +3,18 @@ import time
 
 from mathutils import Matrix
 
-from ..common.animation import find_fcurve, merge_linear_keys
+from ..common.animation import find_fcurve, frame_runs, merge_linear_keys
 from ..common.constants import FOLLOW_PREFIX
 from ..common.logger import log
 from ..common.scene_utils import find_armature
 from ..common.timing import accumulate, count, phase
 from ..pmm import OUTSIDE_FREE
 from .motion import outside_bindings, track_bone
-from .frames import internal_frames
+from .frames import internal_frames, restore_scene_frame
 from . import solve_cache
 
 PARENT_PREFIX = FOLLOW_PREFIX + "Parent"
+NANOEM_HELPER = "ninesync_nanoem_outside_helper"
 
 
 # The inverse of a bone's rest matrix in its armature's space. A bone's Child Of is
@@ -33,10 +34,11 @@ def rest_rotation_inverse(armature, bone):
 
 
 # The Blender target a PMM model index is assigned to, or None.
-def target_for_index(settings, index):
+def target_for_index(settings, index, source_id=None):
     for item in settings.targets:
-        head = item.key.split(":", 1)[0]
-        if head.isdigit() and int(head) == index and item.target is not None:
+        head = item.key.partition(":")[0]
+        matches = item.key == source_id if source_id else head.isdigit() and int(head) == index
+        if matches and item.target is not None:
             return item
     return None
 
@@ -48,17 +50,23 @@ def outside_targets(model, settings):
         return ()
     found = []
     for pair in sorted(model.outside_bones):
-        item = target_for_index(settings, pair[0])
+        item = target_for_index(settings, pair[0], model.outside_model_ids.get(pair[0]))
         found.append((pair, item.target.name if item is not None else None))
     return tuple(found)
 
 
 def remove_outside_constraints(armature):
     removed = 0
+    helpers = set()
     for pose_bone in armature.pose.bones:
         for constraint in [c for c in pose_bone.constraints if c.name.startswith(PARENT_PREFIX)]:
+            if constraint.type == "COPY_TRANSFORMS":
+                helpers.update(obj for obj in (constraint.target, constraint.space_object)
+                               if obj is not None and obj.get(NANOEM_HELPER))
             pose_bone.constraints.remove(constraint)
             removed += 1
+    for obj in helpers:
+        bpy.data.objects.remove(obj, do_unlink=True)
     return removed
 
 
@@ -92,11 +100,84 @@ def constrain_bone(armature, own, pair, parent_armature, parent, keys):
         @ rest_rotation_inverse(armature, own.name).inverted()
         @ rest_inverse(armature, own.name)
     )
+    key_binding(armature, constraint, pair, keys)
+
+
+def key_binding(armature, constraint, pair, keys):
     path = constraint.path_from_id("influence")
     for frame, bound in keys:
         constraint.influence = 1.0 if bound == pair else 0.0
         armature.keyframe_insert(data_path=path, frame=frame)
     set_interpolation(armature, path, "CONSTANT")
+
+
+def nanoem_binding_cycle(armature, own, parent_armature, parent):
+    pending = [(parent_armature, parent)]
+    seen = set()
+    while pending:
+        rig, bone = pending.pop()
+        if rig == armature and bone == own:
+            return True
+        key = rig.as_pointer(), bone.name
+        if key in seen:
+            continue
+        seen.add(key)
+        if bone.parent is not None:
+            pending.append((rig, bone.parent))
+        for constraint in bone.constraints:
+            if constraint.type != "COPY_TRANSFORMS" or not constraint.name.startswith(PARENT_PREFIX):
+                continue
+            helper = constraint.target
+            if helper is not None and helper.get(NANOEM_HELPER) and helper.constraints:
+                source = helper.constraints[0]
+                source_rig = source.target
+                if source_rig is not None and source_rig.type == "ARMATURE":
+                    source_bone = source_rig.pose.bones.get(source.subtarget)
+                    if source_bone is not None:
+                        pending.append((source_rig, source_bone))
+    return False
+
+
+def constrain_nanoem_bone(armature, own, pair, parent_armature, parent, keys):
+    # nanoem right-multiplies the evaluated subject by its inverse rest origin
+    # and the evaluated target. Remove the Blender-specific rest rolls for this
+    # product, then restore the subject's roll. The custom target space provides
+    # the left constant on the target side and its helper provides the right one.
+    own_roll = own.bone.matrix_local.to_quaternion().to_matrix().to_4x4()
+    parent_roll = parent.bone.matrix_local.to_quaternion().to_matrix().to_4x4()
+    prefix = own_roll.inverted() @ Matrix.Translation(-own.bone.head_local)
+    suffix = parent_roll.inverted() @ own_roll
+    helpers = []
+    copy = None
+    try:
+        for label in ("Target", "Space"):
+            helper = bpy.data.objects.new(f"{PARENT_PREFIX}_nanoem_{label}", None)
+            helpers.append(helper)
+            helper[NANOEM_HELPER] = True
+            bpy.context.scene.collection.objects.link(helper)
+            helper.hide_set(True)
+        target, space = helpers
+        target.matrix_basis = suffix
+        follow = target.constraints.new("COPY_TRANSFORMS")
+        follow.target, follow.subtarget = parent_armature, parent.name
+        follow.mix_mode = "BEFORE_FULL"
+
+        space.parent = parent_armature
+        space.matrix_basis = prefix.inverted()
+
+        copy = own.constraints.new("COPY_TRANSFORMS")
+        copy.name = "%s_%d_%d" % (PARENT_PREFIX, pair[0], pair[1])
+        copy.target, copy.space_object = target, space
+        copy.owner_space = "POSE"
+        copy.target_space = "CUSTOM"
+        copy.mix_mode = "AFTER_FULL"
+        key_binding(armature, copy, pair, keys)
+    except Exception:
+        if copy is not None:
+            own.constraints.remove(copy)
+        for helper in helpers:
+            bpy.data.objects.remove(helper, do_unlink=True)
+        raise
 
 
 # The frames a binding is on, one per frame from where it switches on to where the next
@@ -150,7 +231,8 @@ def hold_across_changes(armature, own, keys, states):
     frames = [key.frame for key in keys]
     paths = (own.path_from_id("location"), own.path_from_id("rotation_quaternion"))
     for first, second in zip(frames, frames[1:]):
-        if second - first <= 1 or state_at(first) == state_at(second):
+        # MikuMikuStudio evaluates negative local keys separately from parent switches.
+        if first < 0 or second - first <= 1 or state_at(first) == state_at(second):
             continue
         for path in paths:
             set_interpolation(armature, path, "CONSTANT", first, first)
@@ -284,7 +366,7 @@ def isolated_scene(home, objects):
 def solve_bound_bones(armature, jobs):
     scene = bpy.context.scene
     frames = sorted({f for job in jobs for f in job[3]})
-    previous = scene.frame_current
+    previous = (scene.frame_current, scene.frame_subframe)
     closure = solve_closure(armature, jobs) if ISOLATE else None
     signature = solve_cache.signature(scene, armature, jobs, closure) if CACHE else None
     cached = solve_cache.lookup(signature) if signature is not None else None
@@ -316,10 +398,14 @@ def solve_bound_bones(armature, jobs):
         if work is not None:
             bpy.data.scenes.remove(work)
         with internal_frames():
-            scene.frame_set(previous)
+            restore_scene_frame(scene, *previous)
     with phase("outside_parent_write"):
-        for own in {job[0].name: job[0] for job in jobs}.values():
-            write_solved(armature, own, wanted[own.name])
+        ends = {}
+        for own, _arm, _parent, bound in jobs:
+            # Adjacent jobs can switch parents without any unbound frame.
+            ends.setdefault(own.name, set()).update(f for f in bound if f + 1 not in bound)
+        for name, hold in ends.items():
+            write_solved(armature, armature.pose.bones[name], wanted[name], hold)
     return sum(len(v) for v in wanted.values())
 
 
@@ -381,17 +467,6 @@ CACHE = True
 BOUNDARY_INSERTS = 2
 
 
-# The runs of consecutive frames in a sorted list, as (first, last) pairs.
-def frame_runs(frames):
-    runs = []
-    for frame in frames:
-        if runs and frame == runs[-1][1] + 1:
-            runs[-1][1] = frame
-        else:
-            runs.append([frame, frame])
-    return [tuple(run) for run in runs]
-
-
 # The bone's own (unbound) pose on the frame before and the frame after each solved run,
 # read from its curves before anything is written: MMD plays the bone's own keys right up
 # to the frame a binding switches on and again from the frame it switches off, so these
@@ -425,7 +500,7 @@ def own_pose_edges(armature, own, paths, runs):
 # The first solved frames go through keyframe_insert (see BOUNDARY_INSERTS), the rest
 # straight into the keyframe arrays. Without an active action (or in NLA tweak mode)
 # every frame goes through keyframe_insert.
-def write_solved(armature, own, solved):
+def write_solved(armature, own, solved, binding_ends):
     own.rotation_mode = "QUATERNION"
     if not solved:
         return
@@ -438,7 +513,7 @@ def write_solved(armature, own, solved):
         for path in paths:
             armature.keyframe_insert(data_path=path, frame=frame)
         count("outside_parent_edge_keys", len(paths))
-    hold = {low - 1 for low, _high in runs if low - 1 in edges} | {high for _low, high in runs}
+    hold = {low - 1 for low, _high in runs if low - 1 in edges} | binding_ends
     anim = armature.animation_data
     bulk = anim is not None and anim.action is not None and not anim.use_tweak_mode
     head = frames[:BOUNDARY_INSERTS] if bulk else frames
@@ -484,6 +559,16 @@ def live_bindings(settings, bone_table):
 # Binds the bones MMD binds to another model's bone (a weapon riding on the body, a prop
 # on a hand). table is the VMD name table of this armature and bone_table builds that of
 # a parent's. Returns how many constraints and solved frames were written.
+def nanoem_outside_bone(table, name):
+    # The editor can save a subject under its localized PMX name.
+    bone = table.get(name) or track_bone(table, -1, name, {})
+    if bone is not None:
+        return bone
+    matches = {bone.name: bone for bone in table.values()
+               if getattr(getattr(bone, "mmd_bone", None), "name_e", "") == name}
+    return next(iter(matches.values())) if len(matches) == 1 else None
+
+
 def apply_outside_parents(armature, model, table, settings, bone_table):
     remove_outside_constraints(armature)
     bindings = outside_bindings(model)
@@ -492,15 +577,16 @@ def apply_outside_parents(armature, model, table, settings, bone_table):
     tables = {}
     jobs = []
     written = 0
+    nanoem = bool(model.outside_model_ids)
     for bone_index, keys in bindings.items():
         if not 0 <= bone_index < len(model.bone_names):
             continue
         name = model.bone_names[bone_index]
-        own = track_bone(table, bone_index, name)
+        own = nanoem_outside_bone(table, name) if nanoem else track_bone(table, bone_index, name)
         if own is None:
             log.warning("outside parent of '%s' skipped: no such bone on '%s'", name, armature.name)
             continue
-        if 0 <= bone_index < len(model.bones):
+        if not nanoem and 0 <= bone_index < len(model.bones):
             hold_across_changes(armature, own, model.bones[bone_index], keys)
         for pair in sorted({parent for _frame, parent in keys if parent is not None}):
             if pair[0] == OUTSIDE_FREE:
@@ -513,7 +599,7 @@ def apply_outside_parents(armature, model, table, settings, bone_table):
             if pair[0] == model.index:
                 parent_armature = armature
             else:
-                item = target_for_index(settings, pair[0])
+                item = target_for_index(settings, pair[0], model.outside_model_ids.get(pair[0]))
                 parent_armature = find_armature(item.target) if item is not None else None
             if parent_armature is None:
                 log.warning(
@@ -527,7 +613,8 @@ def apply_outside_parents(armature, model, table, settings, bone_table):
                 tables[pointer] = bone_table(parent_armature)
             parent_name = model.outside_bones.get(pair, "")
             parent_table = tables[pointer]
-            parent = track_bone(parent_table, pair[1], parent_name)
+            parent = (nanoem_outside_bone(parent_table, parent_name) if nanoem
+                      else track_bone(parent_table, pair[1], parent_name))
             if parent is None or (parent_armature == armature and parent.name == own.name):
                 log.warning(
                     "outside parent of '%s' skipped: bone '%s' not found on '%s'",
@@ -536,7 +623,14 @@ def apply_outside_parents(armature, model, table, settings, bone_table):
                     parent_armature.name,
                 )
                 continue
-            if own.parent is None:
+            if nanoem:
+                if nanoem_binding_cycle(armature, own, parent_armature, parent):
+                    log.warning("Skipped nanoem outside parent '%s' -> '%s' because it forms a bone dependency cycle", name, parent.name)
+                    continue
+                constrain_nanoem_bone(armature, own, pair, parent_armature, parent, keys)
+                written += 1
+                how = "nanoem constraint"
+            elif own.parent is None:
                 constrain_bone(armature, own, pair, parent_armature, parent, keys)
                 written += 1
                 how = "constraint"
