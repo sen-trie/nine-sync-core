@@ -5,28 +5,21 @@ import types
 from bpy.app.translations import pgettext_iface as iface_, pgettext_n as n_
 
 from ..common.scene_utils import model_key
-from ..pmm import PmmError, copy_project, parse_pmm
+from ..pmm import PmmError
+from ..project_readers import format_label, read_project_file
+from ..project_readers.mmdx import file_token
 from .motion import summarize_model, track_range
-from .plan import build_plan, parse_checked
+from .plan import build_plan
 from .retime import retime_factor, retime_project
 from .scale import current_scale
 
 
-_cache = {"result": None, "parsed": None}
+_cache = {"result": None}
 
 
-# Content hash a parsed project is kept under, the same one the sync log shows.
+# Display hash for the sync log.
 def content_digest(data):
     return hashlib.md5(data).hexdigest()[:12]
-
-
-# The project the last preview parsed, as a fresh copy, when the file still holds the
-# same bytes; None otherwise. Spares a sync started from the preview a second parse.
-def parsed_copy(digest):
-    kept = _cache["parsed"]
-    if kept is None or kept[0] != digest:
-        return None
-    return copy_project(kept[1])
 
 
 # Cheap fingerprint of every preview input, cheap enough to compare on each redraw. It
@@ -78,7 +71,8 @@ def input_token(scene):
 def analyze(scene):
     settings = scene.mmd_bridge
     result = types.SimpleNamespace(
-        token=input_token(scene), error="", summaries=[], plan=None, scene_tracks=[]
+        token=input_token(scene), error="", summaries=[], plan=None, scene_tracks=[],
+        dependencies=(), producer="", diagnostics=(),
     )
     _cache["result"] = result
     path = bpy.path.abspath(settings.filepath)
@@ -86,13 +80,14 @@ def analyze(scene):
         result.error = iface_("No PMM selected")
         return result
     try:
-        with open(path, "rb") as handle:
-            data = handle.read()
-        project = parse_checked(data, parse_pmm)
+        project = read_project_file(path)
     except (PmmError, OSError) as error:
         result.error = iface_("Could not read the PMM: %s") % error
         return result
-    _cache["parsed"] = (content_digest(data), copy_project(project))
+    result.dependencies = project.dependencies
+    result.diagnostics = project.diagnostics
+    if project.producer:
+        result.producer = format_label(project)
     for model in project.models:
         summary = summarize_model(model)
         summary.key = model_key(model)
@@ -102,6 +97,8 @@ def analyze(scene):
     else:
         for name, keys in ((n_("Camera"), project.camera_keys), (n_("Light"), project.light_keys)):
             result.scene_tracks.append(describe_track(name, keys))
+        if project.focus_keys:
+            result.scene_tracks.append(describe_track(n_("Camera focus"), project.focus_keys))
     factor = retime_factor(scene, settings)
     if factor != 1.0:
         retime_project(project, factor)
@@ -121,9 +118,17 @@ def current_analysis(scene):
     result = _cache["result"]
     if result is not None:
         result.stale = result.token != input_token(scene)
+        if not result.stale:
+            result.stale = any(dependency_changed(path, token) for path, token, _digest in result.dependencies)
     return result
+
+
+def dependency_changed(path, previous):
+    try:
+        return file_token(path) != previous
+    except OSError:
+        return previous is not None
 
 
 def clear_analysis():
     _cache["result"] = None
-    _cache["parsed"] = None

@@ -14,17 +14,24 @@ from ..common.animation import (
 from ..common.constants import (
     ACTION_PREFIX,
     AUDIO_STRIP_NAME,
+    CAMERA_APERTURE_TRACK,
     CAMERA_COLLECTION,
+    CAMERA_FOCUS_TRACK,
     LIGHT_COLLECTION,
+    STUDIO_CAMERA_COLLECTION,
     UV_KEY_PREFIX,
 )
 from ..common.logger import log
 from ..common.scene_utils import find_rig_root, find_scene_collection
 from .audio import sequence_strips
+from .rigging.early_ik import remove_early_ik
 from .ik import restore_ik_influence
 from .mmd_tools_link import mmd_tools_modules
+from .rigging.neo_gaze import restore_gaze_feedback
 from .outside_parent import remove_outside_constraints
-from .rigs import remove_rig
+from .rigs import remove_rig, studio_camera_rigs
+from .mmdx12.studio_placement import clear_keyed_placement
+from .rigging.twist_ik import remove_twist_aims
 from .uv_morphs import clear_uv_channels
 from .visibility import VISIBILITY_PATHS
 
@@ -63,6 +70,7 @@ def model_owner_sets(root):
 # detaching them first. Only these channels are reset later.
 def clean_model_animation(root):
     armature, _meshes, owners = model_owner_sets(root)
+    clear_keyed_placement(root)
     bones = set()
     shape_values = []
     doomed = []
@@ -95,6 +103,10 @@ def clean_model_animation(root):
                     switched = True
         doomed.extend(actions)
     clear_bridge_nla(owners)
+    if armature is not None:
+        remove_early_ik(armature)
+        remove_twist_aims(armature)
+        restore_gaze_feedback(armature)
     # Likewise an IK the clip switched off would stay off.
     if switched:
         restore_ik_influence(armature)
@@ -162,8 +174,18 @@ def clean_camera_light(scene, counts):
                 root = find_rig_root(collection, mmd_type)
         if not collection.objects and not collection.children:
             bpy.data.collections.remove(collection)
+    studio_collection = find_scene_collection(scene, STUDIO_CAMERA_COLLECTION)
+    if studio_collection is not None:
+        for root, _camera in studio_camera_rigs(scene).values():
+            remove_rig(root)
+            counts["rigs"] += 1
+        if not studio_collection.objects and not studio_collection.children:
+            bpy.data.collections.remove(studio_collection)
+    purge_actions(ACTION_PREFIX + "StudioCamera_")
     purge_actions(ACTION_PREFIX + "Scene")
     purge_actions(ACTION_PREFIX + "Light")
+    purge_actions(CAMERA_FOCUS_TRACK)
+    purge_actions(CAMERA_APERTURE_TRACK)
 
 
 # Removes the bridge's sound strip.

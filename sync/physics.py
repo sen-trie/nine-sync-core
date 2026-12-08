@@ -3,9 +3,22 @@ import os
 
 from ..common.constants import ACTION_PREFIX, CLIP_TRACK_NAME
 from ..common.logger import log
-from .clips import find_bridge_clip, place_clip, release_stash
+from .clips import clear_empty_clip, find_bridge_clip, place_clip, release_stash
 from .mmd_tools_link import run_importer
 from .scale import model_scale
+
+
+def physics_track_name(label):
+    suffix = "_physics"
+    stem = (CLIP_TRACK_NAME + "_" + label).encode("utf-8")[:63 - len(suffix)]
+    return stem.decode("utf-8", "ignore") + suffix
+
+
+def clear_physics_clip(armature, label):
+    track = physics_track_name(label)
+    while clip := find_bridge_clip(armature, track):
+        clear_empty_clip(armature, clip, (track,), None)
+        log.info("removed baked physics clip '%s' from '%s'", clip.name, armature.name)
 
 
 # Experimental. Layers a baked physics VMD above the PMM clip on its own NLA track.
@@ -28,7 +41,7 @@ def import_physics_clip(item, armature, settings, label):
     }
     if active_before is not None:
         active_before.use_fake_user = True
-    track = CLIP_TRACK_NAME + "_" + label + "_physics"
+    track = physics_track_name(label)
     existing = find_bridge_clip(armature, track)
     placed = False
     try:

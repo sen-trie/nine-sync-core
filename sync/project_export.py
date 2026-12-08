@@ -32,7 +32,7 @@ from .scale import export_scale
 from .sync_state import rig_layout
 from .targets import refresh_targets, target_usable
 from .tempfiles import remove_file, temp_vmd_path
-from .frames import internal_frames
+from .frames import internal_frames, restore_scene_frame
 from .export_actions import bone_channels, camera_channels, export_actions, morph_channels
 
 
@@ -229,7 +229,7 @@ def collect_visibility(scene, root):
             keys.append(VisibilityKey(frame, 0 if hidden else 1))
     finally:
         with internal_frames():
-            scene.frame_set(current, subframe=subframe)
+            restore_scene_frame(scene, current, subframe)
     factor = export_factor(scene)
     if abs(factor - 1.0) > 1e-6:
         keys = retime_keys(keys, 1.0 / factor, True)

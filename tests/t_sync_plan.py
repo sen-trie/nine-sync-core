@@ -2,6 +2,8 @@ import importlib
 import json
 import os
 import sys
+from types import SimpleNamespace
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from support import REPO, Checks, load, stage
@@ -20,6 +22,7 @@ bone_print = lambda model: motion.digest_tracks(model.bone_names, model.bones, m
 morph_print = lambda model: motion.digest_tracks(model.morph_names, model.morphs, motion.pack_morph_key)
 bone_digests = lambda model: motion.fingerprint_and_digests(model.bone_names, model.bones, motion.pack_bone_key)[1]
 plan_mod = importlib.import_module("ninesync.sync.plan")
+pmx_visibility = importlib.import_module("ninesync.sync.rigging.pmx_visibility")
 state = importlib.import_module("ninesync.sync.sync_state")
 analysis = importlib.import_module("ninesync.sync.analysis")
 engine = importlib.import_module("ninesync.sync.engine")
@@ -48,6 +51,24 @@ def make_model(index=0, name="m", shift=0.0):
 
 # Fingerprints.
 base = make_model()
+named = make_model()
+named.path = "fixture.pmx"
+named.name_addressed = True
+named.bone_names = ["unmapped", "center", "duplicate", "ik"]
+named.bones = [named.bones[0]] * 4
+named.constraints = [3]
+with patch.object(pmx_visibility, "read_visibility", return_value=(
+    ("ik", "duplicate", "center", "duplicate"), (0, 1, 2),
+)) as visibility:
+    checks.check("name-addressed motion uses its own visibility rules by default",
+                 pmx_visibility.hidden_tracks(named, {}, __file__) == () and not visibility.called)
+    checks.check("PMM visibility matches unique hidden FK names across different track order",
+                 pmx_visibility.hidden_tracks(named, {}, __file__, match_pmm=True) == (1,))
+named.bone_names = ["左腕", "左腕捩"]
+arm = SimpleNamespace(rotation_mode="QUATERNION")
+table = {name: arm for name in named.bone_names}
+checks.check("name-addressed PMX motion fits large arm turns",
+             list(plan_mod.twist_tracks(named, table, {}, ())) == [(arm, named.bones[0])])
 checks.check("fingerprint is deterministic", bone_print(base) == bone_print(make_model()))
 checks.check("value change detected", bone_print(base) != bone_print(make_model(shift=1.0)))
 changed = make_model()
@@ -85,6 +106,13 @@ parent, child = make_model(0, "parent"), bind(make_model(1, "child"), 0)
 checks.check("parent model found", motion.outside_parent_models(child) == {0})
 checks.check("unbound model has no parent motion", motion.outside_parent_motion(parent, [parent, child]) == "")
 before = motion.outside_parent_motion(child, [parent, child])
+posed_parent = make_model(0, "parent")
+posed_parent.saved_bone_poses[0] = posed_parent.bones[0][-1]._replace(frame=0)
+checks.check("a saved hidden parent pose invalidates the child's bake",
+             motion.outside_parent_motion(child, [posed_parent, child],
+                                          saved_poses=lambda model: model.saved_bone_poses) != before)
+checks.check("an unused saved parent pose leaves the child's bake alone",
+             motion.outside_parent_motion(child, [posed_parent, child], saved_poses=lambda model: {}) == before)
 moved_parent = make_model(0, "parent", shift=1.0)
 checks.check("parent motion edit changes the child", motion.outside_parent_motion(child, [moved_parent, child]) != before)
 morphed = make_model(0, "parent")
@@ -269,15 +297,81 @@ hidden_model = make_model()
 hidden_model.bone_names = ["center", "still"]
 hidden_model.bones.append([pmm.BoneKey(0, (0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 1.0), INTERP)])
 table = {bone.name: bone for bone in rig.pose.bones}
-checks.check("visible bones not reported", plan_mod.map_bones(hidden_model, table).hidden == [])
+checks.check("visible bones not reported", plan_mod.map_bones(hidden_model, table, {}).hidden == [])
 for bone in rig.pose.bones:
     if hasattr(bone, "hide"):
         bone.hide = True
     else:
         bone.bone.hide = True
-report = plan_mod.map_bones(hidden_model, table)
+report = plan_mod.map_bones(hidden_model, table, {})
 checks.check("moving hidden bone reported", report.hidden == ["center"], report.hidden)
 checks.check("hidden bone keys still imported", report.matched == 2 and report.lost_keys == 0)
+
+# A converted model with the same PMX name in a different scene is a separate rig.
+targets = importlib.import_module("ninesync.sync.targets")
+other_scene = bpy.data.scenes.new("Other playback scene")
+
+
+class TestRootNames(bpy.types.PropertyGroup):
+    name: bpy.props.StringProperty()
+    name_e: bpy.props.StringProperty()
+
+
+bpy.utils.register_class(TestRootNames)
+bpy.types.Object.mmd_root = bpy.props.PointerProperty(type=TestRootNames)
+bpy.types.Object.mmd_type = bpy.props.StringProperty()
+first_root = bpy.data.objects.new("First conversion", None)
+second_root = bpy.data.objects.new("Second conversion", None)
+second_rig = bpy.data.objects.new("Second scene armature", arm_data)
+try:
+    scene.collection.objects.link(first_root)
+    other_scene.collection.objects.link(second_root)
+    other_scene.collection.objects.link(second_rig)
+    rig.parent = first_root
+    second_rig.parent = second_root
+    for root in (first_root, second_root):
+        root.mmd_type = "ROOT"
+        root.mmd_root.name = hidden_model.name
+    project = pmm.PmmProject()
+    project.models = [hidden_model]
+    other_settings = other_scene.mmd_bridge
+    targets.refresh_targets(other_settings, project)
+    row, = other_settings.targets
+    checks.check("automatic matching uses the settings' scene", row.target == second_root, row.target)
+    row.target = first_root
+    first_root.empty_display_size = 10.0
+    other_settings.auto_scale = True
+    other_settings.scale = 0.125
+    checks.check("auto scale ignores a target from a different scene",
+                 plan_mod.current_scale(other_settings) == 0.125)
+    checks.check("preview rejects a target from a different scene",
+                 plan_mod.resolve_target(hidden_model, row, other_scene) == (second_root, "auto"))
+    second_root.empty_display_size = 1.5
+    window = bpy.context.window
+    window.scene = other_scene
+    try:
+        with patch.object(plan_mod, "bone_morph_fingerprint", return_value=""):
+            fallback_motion = plan_mod.build_plan(other_scene, project).items[0].parts["motion"]
+            targets.refresh_targets(other_settings, project)
+            assigned_motion = plan_mod.build_plan(other_scene, project).items[0].parts["motion"]
+    finally:
+        window.scene = scene
+    checks.check("refresh replaces a stale cross-scene target", row.target == second_root, row.target)
+    checks.check("a fresh plan uses the scale of the newly matched target",
+                 fallback_motion.fingerprint == assigned_motion.fingerprint
+                 and fallback_motion.settings != assigned_motion.settings)
+    other_scene.collection.objects.unlink(second_rig)
+    targets.refresh_targets(other_settings, project)
+    checks.check("an armature outside the scene cannot be used even when its root is linked",
+                 row.target is None, row.target)
+finally:
+    rig.parent = None
+    for obj in (first_root, second_root, second_rig):
+        bpy.data.objects.remove(obj, do_unlink=True)
+    bpy.data.scenes.remove(other_scene)
+    del bpy.types.Object.mmd_type
+    del bpy.types.Object.mmd_root
+    bpy.utils.unregister_class(TestRootNames)
 bpy.data.objects.remove(rig)
 
 # Timing.

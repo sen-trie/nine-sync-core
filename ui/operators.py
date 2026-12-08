@@ -9,7 +9,8 @@ from .. import hooks
 from ..common.constants import REPORT_TEXT_NAME, UNIT_SCALE
 from ..common.logger import log
 from ..common.scene_utils import redraw_all
-from ..pmm import PmmError, parse_pmm_file
+from ..pmm import PmmError
+from ..project_readers import PROJECT_GLOB, read_project_file
 from ..sync.accessory_export import refresh_prop_colors
 from ..sync.audio import describe_audio, find_audio_file
 from ..sync.clean import run_clean
@@ -146,7 +147,7 @@ class NINESYNC_OT_one_click_setup(Operator):
     bl_options = {"REGISTER", "UNDO"}
 
     filepath: StringProperty(subtype="FILE_PATH", options={"SKIP_SAVE"})
-    filter_glob: StringProperty(default="*.pmm", options={"HIDDEN"})
+    filter_glob: StringProperty(default=PROJECT_GLOB, options={"HIDDEN"})
 
     @classmethod
     def poll(cls, context):
@@ -173,7 +174,7 @@ class NINESYNC_OT_one_click_setup(Operator):
             self.report({"ERROR"}, "PMM file not found")
             return {"CANCELLED"}
         try:
-            project = parse_pmm_file(path)
+            project = read_project_file(path)
         except (OSError, PmmError) as error:
             self.report({"ERROR"}, str(error))
             log.error("one-click setup failed: %s", error)
@@ -255,7 +256,7 @@ class MMDBRIDGE_OT_scan(Operator):
             return {"CANCELLED"}
         settings = context.scene.mmd_bridge
         try:
-            project = parse_pmm_file(bpy.path.abspath(settings.filepath))
+            project = read_project_file(bpy.path.abspath(settings.filepath))
         except (OSError, PmmError) as error:
             self.report({"ERROR"}, str(error))
             log.error("scan failed: %s", error)

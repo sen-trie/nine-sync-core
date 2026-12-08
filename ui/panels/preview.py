@@ -51,6 +51,10 @@ def change_text(part):
 
 # One changed destination: label, before, arrow, after, left to right.
 def draw_part_change(box, part):
+    if part.part in {"rotation_grants", "twist_aims", "physics_clip"}:
+        box.label(text="%s  >  %s" % (iface_(PART_LABELS[part.part]), part.destination))
+        draw_wrapped(box, iface_(part.reason), PREVIEW_WRAP)
+        return
     row = box.split(factor=0.13, align=True)
     row.label(text=PART_LABELS[part.part])
     sides = row.split(factor=0.47, align=True)
@@ -98,6 +102,11 @@ def draw_unchanged(layout, items):
         edited = any("edits" in part.reason for part in item.parts.values())
         note = iface_("Unchanged, your edits are kept") if edited else iface_("Unchanged")
         flow.label(text="%s (%s)" % (item.pmm_name, note))
+    for item in items:
+        for warning in item.warnings:
+            alert = layout.column()
+            alert.alert = True
+            draw_wrapped(alert, "%s: %s" % (item.pmm_name, warning), PREVIEW_WRAP)
 
 
 # The Preview window: what changed first, what is unchanged last.
@@ -106,6 +115,10 @@ def draw_preview(layout, scene):
     if result is None or result.error or result.plan is None:
         draw_wrapped(layout, result.error if result else iface_("Nothing to preview"), PREVIEW_WRAP)
         return
+    if result.producer:
+        layout.label(text=result.producer)
+        for message in result.diagnostics:
+            draw_wrapped(layout, message, PREVIEW_WRAP)
     selected = [item for item in result.plan.items if item.selected]
     changed = [item for item in selected if item.run_parts]
     unchanged = [item for item in selected if not item.run_parts and item.operation == SKIP]
@@ -158,7 +171,7 @@ class NINESYNC_PT_inspector(Panel):
     bl_region_type = "UI"
     bl_category = NINESYNC_CATEGORY
     bl_parent_id = "NINESYNC_PT_main"
-    bl_order = 4
+    bl_order = 0
     bl_options = {"DEFAULT_CLOSED"}
 
     def draw(self, context):

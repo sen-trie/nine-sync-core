@@ -1,5 +1,6 @@
 from ..common.constants import PMM_FPS
 from ..common.scene_utils import fps_differs, scene_fps
+from .rigging.neo_gaze import capture_gaze_source
 
 
 def retime_factor(scene, settings):
@@ -43,6 +44,7 @@ def retime_project(project, factor):
     if abs(factor - 1.0) < 1e-6:
         return
     for model in project.models:
+        model.gaze_source = capture_gaze_source(model, factor)
         model.bones = [retime_keys(keys, factor) for keys in model.bones]
         model.morphs = [retime_keys(keys, factor) for keys in model.morphs]
         if getattr(model, "placement_keys", ()):

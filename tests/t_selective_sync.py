@@ -8,6 +8,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from support import Checks, load, stage
 
 import bpy
+from mathutils import Vector
 
 
 # Camera and light planned and imported each on its own, and model visibility from the
@@ -315,11 +316,15 @@ vis_project = scene_project()
 vis_project.models = [model]
 plan = plan_mod.build_plan(scene, vis_project)
 checks.check("visibility off by default", "visible" not in plan.items[0].parts, sorted(plan.items[0].parts))
+checks.check("disabled visibility reports source hide keys",
+             any("Enable Sync Model Visibility" in warning for warning in plan.items[0].warnings))
 settings.sync_visibility = True
 plan = plan_mod.build_plan(scene, vis_project)
 part = plan.items[0].parts.get("visible")
 checks.check("hidden model plans visibility", part is not None and part.operation == plan_mod.CREATE, part and part.operation)
 checks.check("visibility destination named", part is not None and part.destination == "MMDBridge_vis_visibility", part and part.destination)
+checks.check("enabled visibility clears the opt-in notice",
+             not any("Enable Sync Model Visibility" in warning for warning in plan.items[0].warnings))
 
 label = "vis"
 visibility.apply_visibility(meshes, model, label)
@@ -420,6 +425,167 @@ for mesh in meshes:
 model.visibility = vis_keys((0, 0))
 plan = plan_mod.build_plan(scene, vis_project)
 checks.check("no meshes is a warning, not a part", "visible" not in plan.items[0].parts and any("no meshes" in w for w in plan.items[0].warnings), plan.items[0].warnings)
+
+projection = importlib.import_module("ninesync.sync.camera_channels.camera_projection")
+camera = bpy.data.objects.new("Projection check", bpy.data.cameras.new("Projection check"))
+scene.collection.objects.link(camera)
+camera.location.y = -45
+camera.data.sensor_fit = "VERTICAL"
+camera.data.type = "ORTHO"
+projection.apply_projection(camera, scene, True)
+
+
+def projection_size(width, height):
+    scene.render.resolution_x, scene.render.resolution_y = width, height
+    scene.frame_set(0)
+    data = camera.evaluated_get(bpy.context.evaluated_depsgraph_get()).data
+    corners = data.view_frame(scene=scene)
+    return tuple(round(max(p[i] for p in corners) - min(p[i] for p in corners), 4) for i in (0, 1))
+
+
+checks.check("nanoem orthographic framing follows Blender's output aspect",
+             projection_size(1280, 800) == (45, 28.125)
+             and projection_size(800, 1280) == (28.125, 45))
+projection.apply_projection(camera, scene, False)
+checks.check("leaving nanoem restores the MMD scale driver", projection.bridge_projection(camera) == "MMD")
+projection.projection_driver(camera).expression = "19.0"
+projection.apply_projection(camera, scene, True)
+checks.check("nanoem projection leaves artist scale drivers in place",
+             projection.projection_driver(camera).expression == "19.0")
+
+focus = importlib.import_module("ninesync.sync.mmdx12.studio_focus")
+focus_keys = (
+    pmm.FocusKey(0, 20),
+    pmm.FocusKey(2, 0, mode="target", target=1, transition=3),
+    pmm.FocusKey(3, 25),
+)
+checks.check("Studio target transition samples stop at the next authored key",
+             focus.focus_transition_samples(focus_keys, 0, 6, 30) == {2.25, 2.5, 2.75})
+checks.check("Studio uses the scene frame grid when it already samples at 120 fps",
+             focus.focus_transition_samples(focus_keys, 0, 6, 120) == set())
+reverse_focus = (pmm.FocusKey(0, 0, mode="target", target=1), pmm.FocusKey(2, 20, transition=2))
+checks.check("Studio also samples a target-to-manual transition at 60 fps",
+             focus.focus_transition_samples(reverse_focus, 2, 4, 60) == {2.5, 3.5})
+automatic_pull = (pmm.FocusKey(0, 20), pmm.FocusKey(2, 0, mode="auto", transition=1))
+checks.check("Studio samples manual-to-automatic focus between scene frames",
+             focus.focus_transition_samples(automatic_pull, 0, 6, 30) == {2.25, 2.5, 2.75})
+checks.check("Studio keeps manual-to-manual focus on the scene frame grid",
+             focus.focus_transition_samples((pmm.FocusKey(0, 20), pmm.FocusKey(2, 25, transition=1)), 0, 6, 30)
+             == set())
+depth_camera = bpy.data.objects.new("Depth probes", bpy.data.cameras.new("Depth probes"))
+scene.collection.objects.link(depth_camera)
+depth_camera.location = (200, 200, 100)
+depth_camera.data.lens = 50
+depth_camera.data.sensor_fit = "VERTICAL"
+depth_camera.data.sensor_height = 36
+depth_camera.data.clip_end = 90
+scene.render.resolution_x, scene.render.resolution_y = 1000, 500
+scene.render.pixel_aspect_x, scene.render.pixel_aspect_y = 1, 1
+scene.render.resolution_percentage = 100
+
+
+def depth_plate(name, x, depth, half):
+    mesh = bpy.data.meshes.new(name)
+    mesh.from_pydata([(-half, -half, 0), (half, -half, 0), (half, half, 0), (-half, half, 0)], [], [(0, 1, 2, 3)])
+    obj = bpy.data.objects.new(name, mesh)
+    obj.location = depth_camera.location + Vector((x, 0, -depth))
+    scene.collection.objects.link(obj)
+    return obj
+
+
+center_plate = depth_plate("Center probe", 0, 12, .25)
+right_plate = depth_plate("Right probe", .79, 18, .24)
+depth_plate("Back wall", 0, 40, 20)
+depth_plate("Hidden foreground", 0, 3, 20).hide_render = True
+bpy.context.view_layer.update()
+graph = bpy.context.evaluated_depsgraph_get()
+evaluated = depth_camera.evaluated_get(graph)
+view = focus.FocusView(evaluated, 1.0)
+with_all = focus.screen_focus_depth(scene, graph, evaluated, view, set())
+checks.check("Studio screen focus averages five axial depths and skips render-hidden geometry",
+             abs(with_all - 30) < 1e-4, with_all)
+with_hidden = focus.screen_focus_depth(scene, graph, evaluated, view, {right_plate})
+checks.check("Studio screen focus honors hidden source models",
+             abs(with_hidden - 34.4) < 1e-4, with_hidden)
+
+cutout_material = bpy.data.materials.new("PMX cutout")
+cutout_material.use_nodes = True
+group = bpy.data.node_groups.new("PMX shader", "ShaderNodeTree")
+group.interface.new_socket(name="Alpha", in_out="INPUT", socket_type="NodeSocketFloat").default_value = 1
+group.interface.new_socket(name="Base Alpha", in_out="INPUT", socket_type="NodeSocketFloat").default_value = 1
+shader = cutout_material.node_tree.nodes.new("ShaderNodeGroup")
+shader.name, shader.node_tree = "mmd_shader", group
+texture = cutout_material.node_tree.nodes.new("ShaderNodeTexImage")
+texture.name = "mmd_base_tex"
+texture.image = bpy.data.images.new("Transparent base", width=2, height=2, alpha=True)
+texture.image.pixels.foreach_set([1, 1, 1, 0] * 4)
+texture.image.update()
+cutout_material.node_tree.links.new(texture.outputs["Alpha"], shader.inputs["Base Alpha"])
+center_plate.data.materials.append(cutout_material)
+center_uv = center_plate.data.uv_layers.new()
+for loop, uv in zip(center_plate.data.loops, center_uv.uv, strict=True):
+    vertex = center_plate.data.vertices[loop.vertex_index].co
+    uv.vector = (vertex.x * 2 + 0.5, vertex.y * 2 + 0.5)
+bpy.context.view_layer.update()
+through_cutout = focus.screen_focus_depth(scene, graph, evaluated, view, set())
+checks.check("Studio screen focus follows depth through a PMX base texture cutout",
+             abs(through_cutout - 35.6) < 1e-4, through_cutout)
+
+depth_camera.location.x += 100
+bpy.context.view_layer.update()
+evaluated = depth_camera.evaluated_get(graph)
+checks.check("Studio screen focus uses cleared depth when all probes miss",
+             focus.screen_focus_depth(scene, graph, evaluated, focus.FocusView(evaluated, 1.0), set()) == 90)
+
+early = importlib.import_module("ninesync.sync.rigging.early_ik")
+shadow_properties = []
+for name, definition in (("is_mmd_shadow_bone", bpy.props.BoolProperty()),
+                         ("mmd_shadow_bone_type", bpy.props.StringProperty())):
+    if not hasattr(bpy.types.PoseBone, name):
+        setattr(bpy.types.PoseBone, name, definition)
+        shadow_properties.append(name)
+early_arm = bpy.data.objects.new("Sleeve evaluation", bpy.data.armatures.new("Sleeve evaluation"))
+scene.collection.objects.link(early_arm)
+bpy.context.view_layer.update()
+with scene_utils.edit_armature_bones(early_arm) as bones:
+    for name, head, tail, parent in (
+        ("Shoulder", (0, 0, 0), (0, 1, 0), None),
+        ("Arm", (0, 1, 0), (0, 2, 0), "Shoulder"),
+        ("Elbow", (0, 2, 0), (0, 3, 0), "Arm"),
+        ("Sleeve", (1, 2.5, 0), (1, 3.5, 0), "Elbow"),
+        ("Goal", (2, 1, 0), (2, 2, 0), None),
+    ):
+        bone = bones.new(name)
+        bone.parent = bones.get(parent) if parent else None
+        bone.head, bone.tail = head, tail
+early_bones = early_arm.pose.bones
+early_bones["Elbow"].rotation_euler.x = 0.3
+
+
+def early_pose(name):
+    bpy.context.view_layer.update()
+    graph = bpy.context.evaluated_depsgraph_get()
+    return early_arm.evaluated_get(graph).pose.bones[name].head.copy()
+
+
+sleeve_before_ik = early_pose("Sleeve")
+late_ik = early_bones["Arm"].constraints.new("IK")
+late_ik.target, late_ik.subtarget, late_ik.chain_count = early_arm, "Goal", 1
+elbow_with_ik = early_pose("Elbow")
+sleeve_with_ik = early_pose("Sleeve")
+branches = (("Arm", "Elbow", "Sleeve"),)
+early.install_early_ik(early_arm, branches)
+checks.check("early PMX sleeve pose coexists with the solved arm",
+             (early_pose("Sleeve") - sleeve_before_ik).length < 1e-5
+             and (early_pose("Elbow") - elbow_with_ik).length < 1e-5
+             and (sleeve_with_ik - sleeve_before_ik).length > 0.1
+             and not early.early_ik_needs_repair(early_arm, branches))
+early.remove_early_ik(early_arm)
+checks.check("Clean removes only the generated evaluation bones and constraints",
+             not early.owned_helpers(early_arm) and not early_arm.animation_data.drivers
+             and (early_pose("Sleeve") - sleeve_with_ik).length < 1e-5)
+for name in shadow_properties:
+    delattr(bpy.types.PoseBone, name)
 
 core.unregister()
 checks.finish()

@@ -1,11 +1,15 @@
+import copy
 import logging
 import traceback
+
+import bpy
 
 from ..common.animation import (
     clear_bridge_nla,
     collect_owners,
     describe_action,
     frame_span,
+    offset_active_keys,
     purge_actions,
     reset_animation,
     restore_points,
@@ -15,10 +19,12 @@ from ..common.animation import (
 from ..common.constants import ACTION_PREFIX, TEMP_PREFIX
 from ..common.logger import log
 from ..common.scene_utils import find_armature, short_text
-from ..common.timing import phase
+from ..common.timing import PROFILE_DETAIL, count, phase
 from ..pmm import bone_track_moves, build_vmd
 from .clips import (
     clip_track_names,
+    clear_empty_clip,
+    find_bridge_clip,
     find_bridge_clip_any,
     model_label,
     owned_clip,
@@ -30,14 +36,23 @@ from .mmd_tools_link import mmd_tools_modules, run_importer
 from .morph_keys import ensure_morph_keys
 from .morphs import report_morphs, resolve_morph_names
 from .bone_morphs import apply_bone_morphs
+from .rigging.arm_ik import bake_wrist_ik
+from .rigging.early_ik import PHYSICS_OVERLAY, install_early_ik, set_physics_overlay
+from .rigging.grants import fix_partial_grants
 from .ik import apply_ik_keys
+from .rigging.ik_translation import correct_ik_translation
+from .rigging.twist_ik import install_twist_aims, twist_aims
+from .rigging.twist_easing import correct_twist_easing
 from .leg_ik import solve_leg_ik
 from .motion import ik_switches, vmd_bone_name
+from .rigging.neo_gaze import apply_gaze_feedback, bake_gaze_feedback, ensure_gaze_helper, gaze_curve_paths
 from .outside_parent import apply_outside_parents
-from .physics import import_physics_clip
+from .physics import clear_physics_clip, import_physics_clip, physics_track_name
 from .rigify import clear_remap, is_rigify_armature, remap_on, retarget
-from .plan import bone_aliases, table_aliases, vmd_bone_table
-from .scale import model_scale
+from .plan import bone_mapping, vmd_bone_table
+from .scale import current_scale, model_scale, studio_instance_scale
+from .retime import retime_factor
+from .mmdx12.studio_placement import apply_studio_placement
 from .sync_state import forget_parts, rig_layout, write_parts
 from .targets import target_usable
 from .tempfiles import remove_file, write_temp_vmd
@@ -50,16 +65,7 @@ ALL_PARTS = ("motion", "shape")
 
 # Logs how many PMM bones match the armature's original bone names. The first thing
 # to check when a model does not move.
-def diagnose_bones(root, model):
-    armature = find_armature(root)
-    if armature is None:
-        log.error(
-            "root '%s' has no armature child; bone animation cannot be applied",
-            root.name,
-        )
-        return
-    table = vmd_bone_table(armature)
-    aliases = table_aliases(table)
+def diagnose_bones(armature, model, table, aliases):
     reached = [
         (aliases.get(i) or vmd_bone_name(n)) in table for i, n in enumerate(model.bone_names)
     ]
@@ -71,8 +77,10 @@ def diagnose_bones(root, model):
         len(matched),
         len(model.bone_names),
     )
-    tracks = dict(zip(model.bone_names, model.bones))
-    losing = [n for n in unmatched if bone_track_moves(tracks[n])]
+    losing = [
+        name for name, keys, ok in zip(model.bone_names, model.bones, reached)
+        if not ok and bone_track_moves(keys)
+    ]
     if losing:
         log.warning("unmatched PMM bones with motion (first 15): %s", losing[:15])
     if len(unmatched) > len(losing):
@@ -95,6 +103,9 @@ def model_frames(model):
     for points in ik_switches(model).values():
         for frame, _state in points:
             yield frame
+    if model.outside_model_ids:
+        for key in model.outside_keys:
+            yield key.frame
 
 
 # Imports one PMM model onto its mmd_tools rig. The PMM keys go through a temp VMD
@@ -103,7 +114,8 @@ def model_frames(model):
 # are moved into reusable NLA clips. parts limits the import to "motion" or "shape":
 # the other part's IDs are left out of the targets, so its actions stay as they are.
 # rebuild (Force Resync) also rebuilds a UV morph setup that looks unchanged.
-def import_model(root, model, settings, item, parts=ALL_PARTS, rebuild=False):
+def import_model(root, model, settings, item, parts=ALL_PARTS, rebuild=False,
+                 previous_spans=None, bone_maps=None, omit_bones=()):
     if not target_usable(root):
         raise RuntimeError(
             "target '%s' has no armature or is not in the scene; reassign the model"
@@ -116,6 +128,8 @@ def import_model(root, model, settings, item, parts=ALL_PARTS, rebuild=False):
     meshes = list(rig.meshes())
     motion = "motion" in parts
     shape = "shape" in parts
+    instance_scale = studio_instance_scale(root) if model.placement else 1.0
+    scale = model_scale(settings, armature, instance_scale)
     targets = [root] if motion else []
     for extra in ([armature] if motion else []) + ([placeholder] + meshes if shape else []):
         if extra is not None and extra not in targets:
@@ -127,18 +141,30 @@ def import_model(root, model, settings, item, parts=ALL_PARTS, rebuild=False):
         [(o.name, o.type) for o in targets],
     )
     label = model_label(model)
-    if motion:
-        diagnose_bones(root, model)
+    aliases = {}
+    table = {}
+    if motion and armature is not None:
+        with phase("import_mapping", label):
+            table, aliases, _ambiguous = bone_mapping(armature, model.name_addressed, bone_maps)
+            diagnose_bones(armature, model, table, aliases)
     morph_map, morph_available = resolve_morph_names(root, meshes, model)
     if shape:
         report_morphs(model, morph_map, morph_available)
+    frame_offset = 0
+    if getattr(model, "signed_frames", False):
+        tracks = ([keys for index, keys in enumerate(model.bones) if index not in omit_bones] if motion else [])
+        if shape:
+            tracks.extend(model.morphs)
+        frame_offset = max(0, -min((keys[0].frame for keys in tracks if keys), default=0))
     with phase("vmd_build", label):
         data = build_vmd(
             model,
             morph_map,
             bones=motion,
             morphs=shape,
-            aliases=bone_aliases(armature) if armature is not None else None,
+            aliases=None if model.name_addressed else aliases,
+            omit_bones=omit_bones,
+            frame_offset=frame_offset,
         )
     if shape:
         try:
@@ -198,7 +224,21 @@ def import_model(root, model, settings, item, parts=ALL_PARTS, rebuild=False):
         else:
             claimed.add(clip.as_pointer())
     low, high = frame_span(model_frames(model))
-    kept = snapshot_outside(owners, low, high, sources if use_clips else None)
+    kept = []
+    for owner in owners:
+        part = "motion" if owner == armature else "shape" if owner in key_owners else None
+        previous = previous_spans.get(part) if previous_spans else None
+        start, end = low, high
+        if part == "motion" and model.outside_parents and model.outside_keys:
+            start = min(start, model.outside_keys[0].frame)
+            end = max(end, model.outside_keys[-1].frame)
+        if previous:
+            start, end = min(start, previous[0]), max(end, previous[1])
+        kept.extend(snapshot_outside([owner], start, end, sources if use_clips else None))
+    if motion and armature is not None:
+        gaze_paths = gaze_curve_paths(armature)
+        if gaze_paths:
+            kept = [channel for channel in kept if channel[0] != armature or channel[1] not in gaze_paths]
     log.info(
         "PMM frame span for '%s': %s-%s; keeping keys outside it on %d curve(s); motion clip=%s; shapekey clip=%s",
         model.name,
@@ -216,44 +256,80 @@ def import_model(root, model, settings, item, parts=ALL_PARTS, rebuild=False):
     for owner in key_owners:
         owner.animation_data.action = None
     purge_actions(ACTION_PREFIX)
-    with phase("vmd_write", label):
-        tmp_path = write_temp_vmd(data, TEMP_PREFIX)
+    # The temporary VMD has no display keys. Keep the root and all shape owners
+    # in the cleanup above even when they have no channels to assign.
+    bone_tracks = [keys for index, keys in enumerate(model.bones) if keys and index not in omit_bones] if motion else []
+    morph_tracks = [keys for keys in model.morphs if keys] if shape else []
+    assignment_targets = []
+    if bone_tracks and armature is not None:
+        assignment_targets.append(armature)
+    if morph_tracks:
+        assignment_targets.extend(
+            obj for obj in targets if getattr(obj.data, "shape_keys", None) is not None
+        )
+    bone_keys = sum(map(len, bone_tracks))
+    morph_keys = sum(map(len, morph_tracks))
+    count("importer_bone_tracks", len(bone_tracks))
+    count("importer_bone_keys", bone_keys)
+    count("importer_morph_tracks", len(morph_tracks))
+    count("importer_morph_keys", morph_keys)
+    if PROFILE_DETAIL:
+        log.debug("importer workload '%s': %d bone tracks/%d keys, %d morph tracks/%d keys, %d assignments",
+                  label, len(bone_tracks), bone_keys, len(morph_tracks), morph_keys, len(assignment_targets))
     placed = False
     try:
-        try:
-            with phase("importer", label):
-                run_importer(
-                    tmp_path,
-                    model_scale(settings, armature),
-                    targets,
-                    ACTION_PREFIX + label,
-                    False,
-                    vmd_bone_table,
-                )
-        finally:
-            remove_file(tmp_path)
+        if assignment_targets:
+            with phase("vmd_write", label):
+                tmp_path = write_temp_vmd(data, TEMP_PREFIX)
+            try:
+                with phase("importer", label):
+                    run_importer(
+                        tmp_path,
+                        scale,
+                        assignment_targets,
+                        ACTION_PREFIX + label,
+                        False,
+                        lambda _obj: table,
+                    )
+                    if frame_offset:
+                        for owner in owners:
+                            offset_active_keys(owner, -frame_offset)
+            finally:
+                remove_file(tmp_path)
         if shape:
             with phase("morph_keys", label):
                 ensure_morph_keys(meshes, model, morph_map, root)
         if motion and armature is not None:
+            try:
+                with phase("rotation_grants", label):
+                    fix_partial_grants(armature)
+            except Exception as error:
+                log.error("rotation grants failed: %s\n%s", error, traceback.format_exc())
             with phase("ik_keys", label):
-                table = vmd_bone_table(armature)
+                correct_ik_translation(armature, model, table, aliases, omit_bones, scale)
+                correct_twist_easing(armature, model, table, aliases, omit_bones)
+                install_twist_aims(armature, twist_aims(armature, model))
                 apply_ik_keys(armature, model, table)
+                bake_wrist_ik(armature, model, table, aliases, scale, omit_bones, low, high)
                 try:
-                    apply_outside_parents(armature, model, table, settings, vmd_bone_table)
+                    parent_table = vmd_bone_table
+                    if model.outside_model_ids:
+                        parent_table = lambda rig: bone_mapping(rig, True, bone_maps)[0]
+                    apply_outside_parents(armature, model, table, settings, parent_table)
                 except Exception as error:
                     log.error("outside parents failed: %s\n%s", error, traceback.format_exc())
                 # A converted Rigify rig needs the solved legs too: its MMD bones have their
                 # IK at influence 0, so they show the FK keys, and the controls are baked from them.
                 if getattr(item, "solve_leg_ik", False):
                     try:
-                        solve_leg_ik(armature, model, table, model_scale(settings, armature))
+                        solve_leg_ik(armature, model, table, scale, omit_bones)
                     except Exception as error:
                         log.error("MMD leg IK failed: %s\n%s", error, traceback.format_exc())
                 try:
                     apply_bone_morphs(armature, root, model)
                 except Exception as error:
                     log.error("bone morphs failed: %s\n%s", error, traceback.format_exc())
+                bake_gaze_feedback(armature, model, table, aliases, omit_bones)
         restored = restore_points(kept)
         tag_actions(plain_owners, label)
         log.info("restored %d preserved key(s) for '%s'", restored, model.name)
@@ -268,14 +344,18 @@ def import_model(root, model, settings, item, parts=ALL_PARTS, rebuild=False):
                     and active_arm is not None
                     and active_arm == arm_clip
                 )
-                item.clip = place_clip(
-                    armature,
-                    arm_clip,
-                    arm_track,
-                    ACTION_PREFIX + label + "_motion_clip",
-                    active_arm,
-                    keep_active,
-                )
+                if armature.animation_data.action is None and not bone_tracks:
+                    clear_empty_clip(armature, arm_clip, (arm_track, _legacy_arm), active_arm)
+                    item.clip = None
+                else:
+                    item.clip = place_clip(
+                        armature,
+                        arm_clip,
+                        arm_track,
+                        ACTION_PREFIX + label + "_motion_clip",
+                        active_arm,
+                        keep_active,
+                    )
             for owner in key_owners:
                 ptr = owner.as_pointer()
                 is_primary = primary_keys is not None and owner == primary_keys
@@ -284,10 +364,14 @@ def import_model(root, model, settings, item, parts=ALL_PARTS, rebuild=False):
                     + label
                     + ("_shapekey_clip" if is_primary else "_shapekey_" + owner.name)
                 )
-                shape_result = place_clip(
-                    owner, sources[ptr], shape_track, clip_name, stash[ptr][1]
-                )
-                if is_primary and shape_result is not None:
+                if owner.animation_data.action is None and not morph_tracks:
+                    clear_empty_clip(owner, sources[ptr], (shape_track, legacy_shape_track), stash[ptr][1])
+                    shape_result = None
+                else:
+                    shape_result = place_clip(
+                        owner, sources[ptr], shape_track, clip_name, stash[ptr][1]
+                    )
+                if is_primary:
                     item.shape_clip = shape_result
             placed = True
     finally:
@@ -348,19 +432,60 @@ def sync_visibility(target, model, settings, entry):
 # Syncs one model row and records OK, WARN or ERROR on it. A failure is contained so
 # the other models still sync. With a plan entry only its running parts import, and the
 # row's record moves forward only once they all succeeded.
-def sync_target(target, model, settings, entry=None):
+def sync_target(target, model, settings, entry=None, bone_maps=None):
     capture = WarningCapture()
     log.addHandler(capture)
     parts = entry.run_parts if entry is not None else ALL_PARTS
     imported = tuple(p for p in parts if p in ALL_PARTS)
     rebuild = entry is None or any(entry.parts[p].forced for p in imported)
     try:
+        if "physics_clip" in parts:
+            clear_physics_clip(find_armature(target.target), model_label(model))
+        baking_gaze = entry is not None and entry.gaze_bake and "motion" in imported
+        if baking_gaze:
+            ensure_gaze_helper(find_armature(target.target))
+        elif entry is not None and entry.gaze_feedback and ("motion" in imported or "rotation_grants" in parts):
+            with phase("rotation_grants", model_label(model)):
+                apply_gaze_feedback(find_armature(target.target), entry.gaze_feedback)
+        if "placement" in parts:
+            with phase("placement", model_label(model)):
+                apply_studio_placement(target.target, model, current_scale(settings), entry.parts["placement"],
+                                       retime_factor(bpy.context.scene, settings))
+        if "rotation_grants" in parts:
+            with phase("rotation_grants", model_label(model)):
+                fix_partial_grants(find_armature(target.target))
+        if "twist_aims" in parts:
+            with phase("ik_keys", model_label(model)):
+                armature = find_armature(target.target)
+                install_twist_aims(armature, twist_aims(armature, model))
         if imported:
+            previous_spans = {
+                name: entry.parts[name].before[1]
+                for name in imported if entry is not None and entry.parts[name].before
+            }
             with phase("model", model_label(model)):
-                import_model(target.target, model, settings, target, imported, rebuild)
+                if "motion" in imported and entry is not None and entry.saved_poses:
+                    # Share the parsed source with Preview and hooks. Only the
+                    # imported motion uses the static transforms of hidden bones.
+                    model = copy.copy(model)
+                    model.bones = list(model.bones)
+                    for index, pose in entry.saved_poses.items():
+                        model.bones[index] = [pose]
+                import_model(
+                    target.target, model, settings, target, imported, rebuild,
+                    previous_spans, bone_maps, entry.omit_bones if entry is not None else (),
+                )
             if entry is not None:
                 layout = rig_layout(target.target)
                 write_parts(target, entry, layout, settings, model_label(model), imported)
+        if "early_ik" in parts or "motion" in imported or "physics_clip" in parts:
+            armature = find_armature(target.target)
+            if armature is not None:
+                if "early_ik" in parts:
+                    install_early_ik(armature, entry.parts["early_ik"].binding)
+                if PHYSICS_OVERLAY in armature:
+                    clip = find_bridge_clip(armature, physics_track_name(model_label(model)))
+                    set_physics_overlay(armature, clip is not None)
         if "visible" in parts:
             sync_visibility(target, model, settings, entry)
     except Exception as error:

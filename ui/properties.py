@@ -264,6 +264,11 @@ class MMDBridgeSettings(PropertyGroup):
         description="Hide and show each model's meshes where the PMM hides and shows the model, in the viewport and in renders. The keys play from their own NLA track, so your own visibility keys stay on top",
         default=False,
     )
+    nanoem_match_pmm_visibility: BoolProperty(
+        name="PMM Bone Visibility for nanoem",
+        description="For PMM projects converted to nanoem NMM or NMA, apply stock MMD's hidden-bone playback rules using the source PMX",
+        default=False,
+    )
     follow_camera: BoolProperty(
         name="Sync Constraints",
         description="Make the camera follow the model and bone stored in each PMM camera keyframe, and the model that bone is bound to through MMD's outside parent (a controller riding on another model)",

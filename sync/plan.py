@@ -1,17 +1,22 @@
 import bpy
+import math
 import os
-import struct
 import types
+from typing import NamedTuple
 from bpy.app.translations import pgettext_n as n_
 
-from ..common.constants import ACTION_PREFIX, IMPORT_FORMAT
-from ..common.scene_utils import find_armature, model_key
-from ..common.timing import phase
-from ..pmm import PmmError, bone_key_moves, encode_name
+from ..common.constants import ACTION_PREFIX, IMPORT_FORMAT, STUDIO_CAMERA_PART
+from ..common.scene_utils import can_edit_armature, find_armature, model_key
+from ..common.timing import count, phase
+from ..pmm import bone_key_moves, encode_name
 from .camera import follow_table
-from .clips import model_label
+from .camera_channels.camera_aperture import aperture_keys, artist_aperture, fstop_driver, managed_driver
+from .camera_channels.camera_projection import artist_projection, bridge_projection, projection_matches
+from .clips import find_bridge_clip, model_label
 from .mmd_tools_link import mmd_tools_version
 from .morphs import group_morph_table, resolve_morph_names
+from .rigging.neo_gaze import GAZE_BAKE_TAG, find_gaze_rig, gaze_feedback, planned_gaze_bake
+from .rigging.twist_easing import twist_segments, twist_tracks
 from .motion import (
     bone_track_moves,
     digest_values,
@@ -26,23 +31,38 @@ from .motion import (
     keys_fingerprint,
     morph_track_moves,
     pack_bone_key,
+    pack_aperture_key,
     pack_camera_key,
+    pack_focus_key,
     pack_light_key,
     pack_morph_key,
     pack_visibility_key,
     track_range,
     visibility_hides,
     VISIBILITY_TRACK,
-    table_aliases,
+    track_bone,
     vmd_bone_name,
 )
 from .retime import retime_factor
 from .outside_parent import outside_targets
 from .bone_morphs import bone_morph_fingerprint
+from .rigging.arm_ik import wrist_chains, wrist_signature
+from .rigging.ik_translation import translation_segments, translation_tracks
+from .rigging.grants import has_partial_grants, partial_grant_state
+from .ik import driven_ik_links
+from .rigging.early_ik import PRE_IK_SOURCE, early_ik_branches, early_ik_needs_repair
+from .physics import physics_track_name
+from .rigging.pmx_visibility import bone_hidden, hidden_tracks
 from .rigify import rigify_signature
-from .scale import current_scale, model_scale
+from .rigs import studio_camera_rigs
+from .scale import PLACEMENT_KEY, PLACEMENT_PARENT_CONSTRAINT, current_scale, model_scale, studio_instance_scale
+from .setup import find_model_file
+from .mmdx12.studio_focus import focus_transition_windows, screen_dimensions
+from .mmdx12.studio_placement import artist_rotation, keyed_parents, placement_clip
+from .mmdx12.studio_opacity import animates_opacity, opacity_current
 from .sync_state import (
     compare_outputs,
+    find_scene_rig,
     part_outputs,
     read_record,
     read_scene_record,
@@ -50,6 +70,7 @@ from .sync_state import (
     scene_outputs,
 )
 from .targets import match_roots, target_usable
+from .rigging.twist_ik import twist_aim_needs_repair, twist_aims
 from .visibility import visibility_action_name
 
 
@@ -61,11 +82,19 @@ PART_LABELS = {
     "motion": n_("Motion"),
     "shape": n_("Shapekey"),
     "visible": n_("Visibility"),
+    "placement": n_("Placement"),
+    "rotation_grants": n_("Rotation grants"),
+    "twist_aims": n_("Twist IK"),
+    "early_ik": n_("PMX sleeve evaluation"),
+    "physics_clip": n_("Baked physics"),
     "camera": n_("Camera"),
+    "focus": n_("Camera focus"),
+    "aperture": n_("Camera aperture"),
+    "projection": n_("Camera projection"),
+    STUDIO_CAMERA_PART: n_("Studio camera"),
     "light": n_("Light"),
 }
 SCENE_KINDS = ("camera", "light")
-READ_ERRORS = (ValueError, IndexError, OverflowError, struct.error)
 
 
 # One destination: a model's bones, shape keys or visibility, or the camera or light.
@@ -87,6 +116,7 @@ class PartPlan:
         self.forced = False
         self.legacy_settings = ()
         self.upgrade = False
+        self.binding = None
 
     @property
     def runs(self):
@@ -108,6 +138,11 @@ class PlanItem:
         self.parts = {}
         self.bones = None
         self.morphs = None
+        self.omit_bones = frozenset()
+        self.saved_poses = {}
+        self.repair_grants = False
+        self.gaze_feedback = ()
+        self.gaze_bake = False
 
     @property
     def run_parts(self):
@@ -133,22 +168,13 @@ class SyncPlan:
         self.scene = {}
 
 
-# Parses PMM bytes. The one place malformed input becomes PmmError for every caller,
-# since a corrupt file can fail in the unpacking as well as in the parser's own checks.
-def parse_checked(data, parse):
-    try:
-        return parse(data)
-    except READ_ERRORS as error:
-        raise PmmError("malformed PMM: %s" % error)
-
-
 # Target for a PMM row: the assigned one when usable, else what refresh_targets will
 # auto-match. Read-only, so the preview agrees with a sync that has not assigned it yet.
-def resolve_target(model, row):
+def resolve_target(model, row, scene):
     root = row.target if row is not None else None
-    if root is not None and target_usable(root):
+    if root is not None and target_usable(root, scene):
         return root, "assigned"
-    tier = match_roots(model)
+    tier = match_roots(model, scene)
     if not tier:
         return None, "unassigned"
     return tier[0], "ambiguous" if len(tier) > 1 else "auto"
@@ -158,6 +184,8 @@ def resolve_target(model, row):
 def bone_name_table(armature):
     table = {}
     for bone in armature.pose.bones:
+        if bone.get(GAZE_BAKE_TAG) or bone.get(PRE_IK_SOURCE):
+            continue
         mmd_bone = getattr(bone, "mmd_bone", None)
         name = mmd_bone.name_j if mmd_bone is not None else ""
         table[name or bone.get("mmd_bone_name_j", bone.get("name_j", bone.name))] = bone
@@ -191,7 +219,6 @@ def repeats_bone_names(armature):
 # and the bone's PMX index, so the bones stay apart and the PMM's own cut name (which
 # can end in half a character) is never what is matched.
 def bone_aliases(armature):
-    found = {}
     named = []
     for bone in armature.pose.bones:
         mmd_bone = getattr(bone, "mmd_bone", None)
@@ -200,6 +227,11 @@ def bone_aliases(armature):
         if not name or index < 0:
             continue
         named.append((name, index))
+    return aliases_for_names(named)
+
+
+def aliases_for_names(named):
+    found = {}
     names = {name for name, _index in named}
     counts = {}
     pmx_names = []
@@ -220,11 +252,18 @@ def bone_aliases(armature):
 # or characters cp932 lacks), the name the VMD carries instead, when no other bone
 # carries the same one. The importer looks VMD names up in this table, so those bones
 # get their motion; MMD itself keys bones by index and never loses them.
-def vmd_bone_table(armature):
+def vmd_bone_table(armature, aliases=None):
+    if aliases is None:
+        return bone_mapping(armature)[0]
     table = bone_name_table(armature)
-    by_id = {getattr(b.mmd_bone, "bone_id", -1): b for b in armature.pose.bones if getattr(b, "mmd_bone", None) is not None}
-    for index, alias in bone_aliases(armature).items():
-        table[alias] = by_id[index]
+    if aliases:
+        by_id = {getattr(b.mmd_bone, "bone_id", -1): b for b in armature.pose.bones if getattr(b, "mmd_bone", None) is not None}
+        for index, alias in aliases.items():
+            table[alias] = by_id[index]
+    return add_carried_names(table)
+
+
+def add_carried_names(table):
     carried = {}
     for name, bone in table.items():
         short = vmd_bone_name(name)
@@ -236,17 +275,67 @@ def vmd_bone_table(armature):
     return table
 
 
-# mmd_tools hides the bones the PMX marks not visible; Blender 5 keeps that flag on the
-# pose bone, older builds on the bone. MMD never plays keys on such bones.
-def bone_hidden(pose_bone):
-    return bool(getattr(pose_bone, "hide", False) or pose_bone.bone.hide)
+def named_motion_table(armature):
+    table, _aliases, ambiguous = bone_mapping(armature, name_addressed=True)
+    return table, ambiguous
+
+
+def name_addressed_table(names):
+    repeated = {stem for name in names if (stem := shared_name(name, names))}
+    ambiguous = repeated | {vmd_bone_name(stem) for stem in repeated}
+    carried = {}
+    for name, bone in names.items():
+        short = vmd_bone_name(name)
+        if short in carried:
+            ambiguous.add(short)
+        carried[short] = bone
+    table = {name: bone for name, bone in (names | carried).items() if name not in ambiguous}
+    return table, ambiguous
+
+
+class BoneIdentity(NamedTuple):
+    blender_name: str
+    pointer: int
+    pmx_name: str
+    match_name: str
+    index: int
+
+
+def bone_mapping(armature, name_addressed=False, cache=None):
+    bones = [bone for bone in armature.pose.bones if not (bone.get(GAZE_BAKE_TAG) or bone.get(PRE_IK_SOURCE))]
+    inputs = []
+    for bone in bones:
+        metadata = getattr(bone, "mmd_bone", None)
+        pmx_name = metadata.name_j if metadata is not None else ""
+        original_name = pmx_name or bone.get("mmd_bone_name_j", bone.get("name_j", bone.name))
+        index = getattr(metadata, "bone_id", -1)
+        inputs.append(BoneIdentity(bone.name, bone.as_pointer(), pmx_name, original_name, index))
+    key = armature.session_uid, armature.data.session_uid, name_addressed
+    previous = cache.get(key) if cache is not None else None
+    if previous is not None and previous[0] == inputs:
+        count("bone_mapping_reused")
+        return previous[1]
+
+    count("bone_mapping_built")
+    names = {row.match_name: bone for row, bone in zip(inputs, bones)}
+    if name_addressed:
+        table, ambiguous = name_addressed_table(names)
+        mapping = table, {}, ambiguous
+    else:
+        aliases = aliases_for_names([(row.pmx_name, row.index) for row in inputs if row.pmx_name and row.index >= 0])
+        if aliases:
+            by_index = {row.index: bone for row, bone in zip(inputs, bones)}
+            names.update((alias, by_index[index]) for index, alias in aliases.items())
+        mapping = add_carried_names(names), aliases, set()
+    if cache is not None:
+        cache[key] = inputs, mapping
+    return mapping
 
 
 # Which source tracks reach the rig, given vmd_bone_table. 'cut' are names longer than a
 # VMD can carry that another bone shares the carried name with: they exist on the rig
-# but the importer cannot tell them apart. 'hidden' are moving tracks on bones
-# hidden in the PMX: they are still imported, so Blender plays motion MMD ignores.
-def map_bones(model, table):
+# but the importer cannot tell them apart. 'hidden' reflects the Blender viewport.
+def map_bones(model, table, aliases):
     report = types.SimpleNamespace(
         tracks=len(model.bones),
         matched=0,
@@ -260,7 +349,6 @@ def map_bones(model, table):
         mappable_keys=0,
         lost_keys=0,
     )
-    aliases = table_aliases(table)
     for index, (name, keys) in enumerate(zip(model.bone_names, model.bones)):
         moves = bone_track_moves(keys)
         report.animated += 1 if moves else 0
@@ -330,27 +418,36 @@ LEGACY_VERSIONS = ((0, 4, 0), (0, 5, 0))
 # Everything besides the PMM keys that shapes a part's action. A change here means the
 # existing output no longer matches what a sync would produce. Returns the hash and the
 # hashes a pre-IMPORT_FORMAT record would hold for the same import.
-def part_settings(part, scene, settings, root, signature, row):
+def part_settings(part, scene, settings, root, signature, row, instance_scale=1.0, has_grants=None, solved_legs=False,
+                  *, armature=None, base_scale=None):
     retime = round(retime_factor(scene, settings), 6)
-    scale = round(model_scale(settings, find_armature(root)), 6)
     if part == "visible":
         current = digest_values("format", IMPORT_FORMAT, part, retime, root.name, signature)
         legacy = [digest_values(v, retime, root.name, signature) for v in LEGACY_VERSIONS]
         return current, tuple(legacy)
+    if armature is None:
+        armature = find_armature(root)
+    scale = round(model_scale(settings, armature, instance_scale, base_scale=base_scale), 6)
     # The removed Update Frame Range option, as records hashed it; always off now.
     frame_range = False
     physics = physics_state(row, settings) if part == "motion" else None
     extra = physics if part == "motion" else bool(settings.uv_morphs)
-    remap = rigify_signature(find_armature(root), row) if part == "motion" else None
+    remap = rigify_signature(armature, row, solved_legs) if part == "motion" else None
     if remap is not None:
         extra = (physics, remap)
     # Added only when on, so records of syncs made without it stay valid.
     if part == "motion" and getattr(row, "solve_leg_ik", False):
-        extra = (extra, "mmd_leg_ik")
+        extra = (extra, "mmd_leg_ik_v7")
     # Rigs that repeat bone names have imported differently since their tracks got index
     # aliases, so their older records no longer match; others' records stay valid.
-    if part == "motion" and repeats_bone_names(find_armature(root)):
+    if part == "motion" and repeats_bone_names(armature):
         extra = (extra, "shared_names")
+    # Likewise rigs with partial rotation grants, since those became MMD slerps.
+    if part == "motion":
+        if has_grants is None:
+            has_grants = has_partial_grants(armature)
+        if has_grants:
+            extra = (extra, "grant_slerp")
     current = digest_values(
         "format", IMPORT_FORMAT, part, retime, scale, frame_range, root.name, extra, signature
     )
@@ -453,7 +550,8 @@ CHANGED_TEXT = {
 
 # Plans one part of a mapped model. Every part lives on NLA tracks, so outputs are
 # compared as clips.
-def plan_part(part, item, model, row, root, layout, scene, settings, signature, record, force, check_edits=True, parent_motion=None, memo=None):
+def plan_part(part, item, model, row, root, layout, scene, settings, signature, record, force,
+              check_edits=True, parent_motion=None, memo=None, has_grants=None, *, base_scale=None):
     label = model_label(model)
     plan = PartPlan(part)
     names, tracks, pack = part_source(part, model)
@@ -461,12 +559,17 @@ def plan_part(part, item, model, row, root, layout, scene, settings, signature, 
         if part == "motion":
             plan.fingerprint, digests = bone_fingerprint(model, memo)
             plan.tracks = dict(digests)
+            if item.saved_poses:
+                for index, key in item.saved_poses.items():
+                    plan.tracks[model.bone_names[index]] = digest_values(key.location, key.rotation)[:8]
         else:
             plan.fingerprint, plan.tracks = fingerprint_and_digests(names, tracks, pack)
         ik = ik_fingerprint(model) if part == "motion" else ""
         if ik:
             plan.fingerprint = digest_values(plan.fingerprint, ik)
             plan.tracks[IK_TRACK] = ik[:8]
+            if getattr(row, "solve_leg_ik", False):
+                signature = digest_values(signature, "leg_ik_switch_holds")
         outside = outside_fingerprint(model) if part == "motion" else ""
         if outside:
             outside = digest_values(outside, outside_targets(model, settings))
@@ -480,9 +583,19 @@ def plan_part(part, item, model, row, root, layout, scene, settings, signature, 
         if morphs:
             plan.fingerprint = digest_values(plan.fingerprint, morphs)
             plan.tracks[BONE_MORPH_TRACK] = morphs[:8]
-    plan.frame_range = track_range(tracks)
+    source_fingerprint = plan.fingerprint
+    if part == "motion" and item.saved_poses:
+        plan.fingerprint = digest_values(source_fingerprint, sorted(item.saved_poses.items()))
+        signature = digest_values(signature, "saved_hidden_poses")
+    span_tracks = (*tracks, model.outside_keys) if outside or (part == "motion" and model.outside_model_ids) else tracks
+    plan.frame_range = track_range(span_tracks)
     plan.keys = sum(len(k) for k in tracks)
-    plan.settings, plan.legacy_settings = part_settings(part, scene, settings, root, signature, row)
+    instance_scale = studio_instance_scale(root) if getattr(model, "placement", None) else 1.0
+    plan.settings, plan.legacy_settings = part_settings(
+        part, scene, settings, root, signature, row, instance_scale, has_grants,
+        bool(getattr(row, "solve_leg_ik", False) and model.constraints),
+        armature=layout.armature, base_scale=base_scale,
+    )
     current = part_outputs(row, layout, part, label, not check_edits) if row is not None else []
     plan.destination, plan.exists = describe_destination(part, current, label)
     saved = None
@@ -502,23 +615,47 @@ def plan_part(part, item, model, row, root, layout, scene, settings, signature, 
         plan.reason = "Force Resync"
         plan.forced = True
         return plan
-    changed = saved is not None and saved.get("fingerprint") != plan.fingerprint
+    # An older record may know every source key but predate saved-pose import.
+    # Migrate it as a settings change so an artist-edited clip stays protected.
+    changed = saved is not None and saved.get("fingerprint") not in (source_fingerprint, plan.fingerprint)
     decide(plan, saved, note, current, changed, True, CHANGED_TEXT[part], check_edits)
     if part == "visible" and plan.runs and not visibility_hides(model.visibility):
         plan.reason = "PMM no longer hides the model; its NineSync visibility keys will be removed"
     return plan
 
 
+def hidden_playback(model, root, armature, table, aliases, settings):
+    match_pmm = getattr(settings, "nanoem_match_pmm_visibility", False) and model.source_id.startswith("nanoem:")
+    if (model.name_addressed and not match_pmm) or not model.path.lower().endswith(".pmx"):
+        return frozenset(), {}
+    path = find_model_file(model, bpy.path.abspath(settings.filepath))
+    omitted = hidden_tracks(model, root, path, match_pmm=match_pmm)
+    if omitted and model.constraints:
+        controls = {
+            bone.name for index in model.constraints
+            if 0 <= index < len(model.bone_names)
+            and (bone := track_bone(table, index, model.bone_names[index], aliases)) is not None
+        }
+        links = driven_ik_links(armature, controls)
+        # Hidden IK links can still carry FK keys, even with the IK switch off.
+        omitted = (index for index in omitted
+                   if track_bone(table, index, model.bone_names[index], aliases) not in links)
+    hidden = frozenset(omitted)
+    poses = {i: model.saved_bone_poses[i] for i in hidden if i in model.saved_bone_poses}
+    return hidden.difference(poses), poses
+
+
 # Plans one PMM model into an item. Reads the rig and the record; writes nothing.
 # parent_motion, when given, returns the hash of the motion of the other models this one
 # is bound to; it is called only for a mapped model whose motion is planned. memo holds
 # the plan's bone fingerprints (motion.bone_fingerprint).
-def plan_model(model, row, scene, settings, source, force, check_edits=True, parent_motion=None, memo=None):
+def plan_model(model, row, scene, settings, source, force, check_edits=True,
+               parent_motion=None, memo=None, studio_targets=None, bone_maps=None, *, base_scale=None):
     key = model_key(model)
     item = PlanItem(key, model.name or model.name_en or key)
     item.source = source
     item.selected = row.enabled if row is not None else True
-    root, item.mapping = resolve_target(model, row)
+    root, item.mapping = resolve_target(model, row, scene)
     if root is None:
         item.reason = "No target assigned"
         item.warnings.append("No mmd_tools model matches; assign a target")
@@ -531,18 +668,17 @@ def plan_model(model, row, scene, settings, source, force, check_edits=True, par
         item.reason = "Target has no armature"
         return item
     with phase("mapping", item.pmm_name):
-        table = vmd_bone_table(layout.armature)
+        table, aliases, ambiguous = bone_mapping(layout.armature, model.name_addressed, bone_maps)
+        if ambiguous:
+            lost = sorted({name for name in model.bone_names if vmd_bone_name(name) in ambiguous})
+            if lost:
+                item.warnings.append("VMD tracks match multiple target bones: %s" % ", ".join(lost))
         resolved = resolve_morph_names(root, layout.meshes, model)[0]
-        item.bones = map_bones(model, table)
+        item.bones = map_bones(model, table, aliases)
         item.morphs = map_morphs(model, resolved)
     if item.bones.lost_keys:
         item.warnings.append(
             "%d moving key(s) on bones the target lacks will be omitted" % item.bones.lost_keys
-        )
-    if item.bones.hidden:
-        item.warnings.append(
-            "%d keyed bone(s) are hidden in the PMX (%s...). MMD does not play them, but Blender will"
-            % (len(item.bones.hidden), item.bones.hidden[0])
         )
     if item.morphs.missing:
         item.warnings.append(
@@ -550,27 +686,211 @@ def plan_model(model, row, scene, settings, source, force, check_edits=True, par
         )
     if not item.selected:
         return item
+    if not settings.use_physics_vmd or row is None or not row.physics_vmd:
+        track = physics_track_name(model_label(model))
+        clip = find_bridge_clip(layout.armature, track)
+        if clip is not None:
+            physics = item.parts["physics_clip"] = PartPlan("physics_clip")
+            physics.operation = UPDATE
+            physics.destination = clip.name
+            physics.reason = "Remove the baked physics clip because physics VMD is off or unset"
+    item.omit_bones, item.saved_poses = hidden_playback(model, root, layout.armature, table, aliases, settings)
+    if getattr(model, "placement", None) is not None:
+        item.parts["placement"] = plan_studio_placement(
+            model, root, settings, source, force, studio_targets, retime_factor(scene, settings), layout.meshes
+        )
     record = read_record(row) if row is not None else None
     bone_signature = digest_values(layout.armature.name, sorted(table))
+    wrist_bake = wrist_signature(wrist_chains(layout.armature, model, table, aliases))
+    if wrist_bake:
+        bone_signature = digest_values(bone_signature, "armikplus_wrist_ik_v2", wrist_bake)
+    translation_controls = sorted({
+        bone.name for bone, _, keys in translation_tracks(model, table, aliases, item.omit_bones)
+        if next(translation_segments(keys), None) is not None
+    })
+    if translation_controls:
+        bone_signature = digest_values(bone_signature, "ik_source_translation", translation_controls)
+    eased_twists = sorted(
+        bone.name for bone, keys in twist_tracks(model, table, aliases, item.omit_bones | item.saved_poses.keys())
+        if next(twist_segments(keys), None) is not None
+    )
+    if eased_twists:
+        bone_signature = digest_values(bone_signature, "pmx_twist_easing", eased_twists)
+    aims = twist_aims(layout.armature, model)
+    keyed_aims = tuple(aim.goal.name for aim in aims if aim.keyed)
+    if keyed_aims:
+        # Old actions contain switches for the original IK only.
+        bone_signature = digest_values(bone_signature, "nuthouse_twist_aim", keyed_aims)
+    if item.omit_bones:
+        bone_signature = digest_values(bone_signature, "pmx_visibility", sorted(item.omit_bones))
     groups = sorted(
         (name, tuple((o.morph_type, o.name, round(o.factor, 6)) for o in group.data))
         for name, group in group_morph_table(root).items()
     )
     morph_signature = digest_values(sorted(resolved.items()), groups)
-    if model.bones:
-        item.parts["motion"] = plan_part(
-            "motion", item, model, row, root, layout, scene, settings, bone_signature, record, force, check_edits, parent_motion, memo
+    saved_parts = record.get("parts", {}) if (
+        record is not None and record.get("source") == source and record.get("target") == root.name
+    ) else {}
+    has_motion = getattr(model, "has_motion_sidecar", False)
+    has_bones = bool(model.bones)
+    if getattr(model, "name_addressed", False):
+        has_bones = any(model.bones) or bool(model.ik_keys) or bool(model.outside_model_ids)
+    if has_bones or (has_motion and "motion" in saved_parts):
+        with phase("rotation_grant_check", item.pmm_name):
+            has_grants, repair_grants = partial_grant_state(layout.armature)
+            gaze = find_gaze_rig(layout.armature, model, table, aliases)
+            if gaze is not None:
+                item.gaze_bake = planned_gaze_bake(layout.armature, gaze, model) is not None
+                item.gaze_feedback = gaze_feedback(layout.armature, gaze, model, item.gaze_bake)
+                if item.gaze_bake:
+                    bone_signature = digest_values(bone_signature, "neo_gaze_roll", model.gaze_source)
+        item.repair_grants = repair_grants
+        motion = item.parts["motion"] = plan_part(
+            "motion", item, model, row, root, layout, scene, settings, bone_signature,
+            record, force, check_edits, parent_motion, memo, has_grants, base_scale=base_scale,
         )
-    if model.morphs and layout.meshes:
+        if item.omit_bones:
+            motion.warnings.append(
+                "PMM playback skips %d moving track(s) hidden in the source PMX."
+                % len(item.omit_bones)
+            )
+        if (repair_grants or item.gaze_feedback) and motion.operation == SKIP:
+            repair = PartPlan("rotation_grants")
+            repair.operation = UPDATE
+            repair.destination = layout.armature.name
+            repair.reason = ("Update feedback into the NEO gaze solver" if item.gaze_feedback
+                             else "Repair partial rotation grants on the rig")
+            item.parts["rotation_grants"] = repair
+        if motion.operation == SKIP and any(map(twist_aim_needs_repair, aims)):
+            repair = PartPlan("twist_aims")
+            repair.operation = UPDATE
+            repair.destination = layout.armature.name
+            repair.reason = "Repair the one-link arm twist constraints"
+            item.parts["twist_aims"] = repair
+        armature = layout.armature
+        mmd_root = getattr(root, "mmd_root", None)
+        if isinstance(armature, bpy.types.Object) and not getattr(mmd_root, "is_built", True):
+            branches = early_ik_branches(armature, model)
+            if early_ik_needs_repair(armature, branches) and can_edit_armature(armature):
+                repair = PartPlan("early_ik")
+                repair.operation = UPDATE
+                repair.destination = armature.name
+                repair.reason = "Preserve sleeve poses evaluated before the auxiliary arm IK"
+                repair.binding = branches
+                item.parts["early_ik"] = repair
+    if layout.meshes and (model.morphs or (has_motion and "shape" in saved_parts)):
         item.parts["shape"] = plan_part(
-            "shape", item, model, row, root, layout, scene, settings, morph_signature, record, force, check_edits
+            "shape", item, model, row, root, layout, scene, settings, morph_signature, record, force, check_edits,
+            base_scale=base_scale,
         )
-    if settings.sync_visibility:
+    if settings.sync_visibility and (model.visibility or not getattr(model, "source_id", "")):
         plan_visibility(item, model, row, root, layout, scene, settings, record, force, check_edits)
+    elif not settings.sync_visibility:
+        hidden = next((key for key in model.visibility if not key.visible), None)
+        if hidden is not None:
+            item.warnings.append(
+                "The source hides this model at frame %d. Enable Sync Model Visibility to import its show and hide keys."
+                % hidden.frame
+            )
     if "motion" in item.parts and row is not None and settings.use_physics_vmd and row.physics_vmd:
         if not os.path.isfile(bpy.path.abspath(row.physics_vmd)):
             item.parts["motion"].warnings.append("Baked physics VMD not found")
     return item
+
+
+def placement_parents(model):
+    return tuple(key.parent for key in model.placement_keys) if model.placement_keys else (model.placement_parent,)
+
+
+def placement_binding(model, root, binding, studio_targets):
+    if binding is None:
+        return None
+    slot, source_bone = binding
+    # Blender evaluates all constraint targets as dependencies, even at zero influence.
+    visited, active, pending = set(), {model.index}, [(slot, False)]
+    while pending:
+        ancestor, exiting = pending.pop()
+        if exiting:
+            active.remove(ancestor)
+            visited.add(ancestor)
+            continue
+        if ancestor in active:
+            raise ValueError("Studio prop parent forms a cycle")
+        if ancestor in visited:
+            continue
+        active.add(ancestor)
+        pending.append((ancestor, True))
+        model_at_slot, _target = studio_targets.get(ancestor, (None, None))
+        if model_at_slot is not None:
+            pending.extend((p[0], False) for p in placement_parents(model_at_slot) if p is not None)
+    _parent_model, parent = studio_targets.get(slot, (None, None))
+    if parent is None or not target_usable(parent):
+        raise ValueError("Studio prop parent slot %d has no usable target" % slot)
+    bone_name = ""
+    if source_bone:
+        parent = find_armature(parent)
+        names = bone_name_table(parent)
+        bone = names.get(source_bone)
+        if bone is None:
+            raise ValueError("Studio prop parent bone '%s' is missing" % source_bone)
+        if any(shared_name(name, names) == source_bone for name in names):
+            raise ValueError("Studio prop parent bone '%s' is ambiguous" % source_bone)
+        bone_name = bone.name
+    if parent == root or parent in root.children_recursive:
+        raise ValueError("Studio prop parent uses the prop's own rig")
+    return parent.name, bone_name
+
+
+def active_placement_binding(constraint):
+    if constraint is None or constraint.type != "CHILD_OF" or constraint.mute or constraint.target is None:
+        return None
+    return constraint.target.name, constraint.subtarget
+
+
+def plan_studio_placement(model, root, settings, source, force, studio_targets, factor=1.0, meshes=()):
+    part = PartPlan("placement")
+    part.destination = root.name
+    previous = root.get(PLACEMENT_KEY)
+    part.exists = previous is not None
+    parents = placement_parents(model)
+    try:
+        resolved = {p: placement_binding(model, root, p, studio_targets or {})
+                    for p in dict.fromkeys(parents) if settings.sync_model_constraints}
+    except ValueError as error:
+        part.reason = str(error)
+        return part
+    bindings = tuple(resolved.get(p) for p in parents)
+    static = root.constraints.get(PLACEMENT_PARENT_CONSTRAINT)
+    animated = keyed_parents(root)
+    clip = placement_clip(root)
+    scale = round(current_scale(settings), 6)
+    if model.placement_keys:
+        if artist_rotation(root):
+            part.reason = "Studio keyed placement would replace artist rotation channels"
+            return part
+        part.binding = bindings
+        part.frame_range = (model.placement_keys[0].frame, model.placement_keys[-1].frame)
+        part.keys = len(model.placement_keys)
+        part.fingerprint = digest_values(source, model.source_id, model.placement_keys, bindings, scale, factor)
+        expected = tuple(dict.fromkeys(p for p in bindings if p is not None))
+        intact = (clip is not None and root.rotation_mode == "QUATERNION" and static is None
+                  and tuple(active_placement_binding(c) for c in animated) == expected)
+    else:
+        part.binding = bindings[0]
+        part.fingerprint = digest_values(source, model.source_id, model.placement,
+                                         model.placement_parent, part.binding, scale)
+        intact = clip is None and not animated and (
+            static is None if part.binding is None
+            else active_placement_binding(static) == part.binding and static.influence == 1.0)
+    if force or part.fingerprint != previous or not intact or not opacity_current(
+        root, meshes, animates_opacity(model.placement_keys)
+    ):
+        part.operation = UPDATE if part.exists else CREATE
+        part.reason = "Force Resync" if force else "Source placement or attachment changed"
+    else:
+        part.operation = SKIP
+        part.reason = "Placement unchanged"
+    return part
 
 
 # The visibility part: planned while the PMM hides the model, or while NineSync keys from
@@ -597,6 +917,24 @@ def plan_visibility(item, model, row, root, layout, scene, settings, record, for
 def scene_settings(kind, scene, settings, project):
     retime = round(retime_factor(scene, settings), 6)
     scale = round(current_scale(settings), 6)
+    if kind == "focus":
+        keys = project.focus_keys or ()
+        legacy_windows = {legacy for _, _, legacy in focus_transition_windows(keys)}
+        if False in legacy_windows:
+            detail = "dynamic_pull_subframes"
+        elif legacy_windows:
+            detail = "manual_target_subframes"
+        else:
+            detail = "manual_distance"
+        depth = ("raster_texture_alpha",) if any(key.mode != "manual" for key in keys) else ()
+        return digest_values("format", IMPORT_FORMAT, kind, detail, retime, scale, *depth), (), []
+    if kind == "aperture":
+        rig = find_scene_rig(scene, "camera")
+        conflict = rig is not None and artist_aperture(rig[1].data)
+        warnings = ["Artist camera aperture animation takes precedence over Studio aperture scale"] if conflict else []
+        return digest_values("format", IMPORT_FORMAT, kind, retime, conflict), (), warnings
+    if kind == STUDIO_CAMERA_PART:
+        return digest_values("format", IMPORT_FORMAT, kind, retime, scale), (), []
     if kind == "light":
         current = digest_values("format", IMPORT_FORMAT, kind, retime, scale)
         legacy = [digest_values((v, retime, scale)) for v in LEGACY_VERSIONS]
@@ -616,12 +954,14 @@ def scene_settings(kind, scene, settings, project):
 SCENE_SOURCES = {
     "camera": ("camera_keys", pack_camera_key, "sync_camera", ACTION_PREFIX + "Scene"),
     "light": ("light_keys", pack_light_key, "sync_light", ACTION_PREFIX + "Light"),
+    "focus": ("focus_keys", pack_focus_key, "sync_camera", PART_LABELS["focus"]),
+    "aperture": ("focus_keys", pack_aperture_key, "sync_camera", PART_LABELS["aperture"]),
 }
 
 
 # Plans the camera or the light on its own, with the decision table of a model part:
 # a camera edit leaves the light alone and the other way round.
-def plan_scene_part(kind, scene, project, settings, record, record_note, force, check_edits=True):
+def plan_scene_part(kind, scene, project, settings, record, record_note, force, check_edits=True, focus_inputs=None):
     attribute, pack, toggle, default_name = SCENE_SOURCES[kind]
     plan = PartPlan(kind)
     current = scene_outputs(scene, kind, not check_edits)
@@ -633,12 +973,12 @@ def plan_scene_part(kind, scene, project, settings, record, record_note, force, 
     if project.scene_error:
         plan.reason = "Camera and light could not be read: %s" % project.scene_error
         return plan
-    keys = getattr(project, attribute)
+    keys = aperture_keys(project) if kind == "aperture" else getattr(project, attribute)
     if not getattr(settings, toggle):
         plan.operation = SKIP
         plan.reason = "%s sync is off" % PART_LABELS[kind]
         return plan
-    if not keys:
+    if not keys and (kind not in {"focus", "aperture"} or keys is None or not plan.exists):
         plan.operation = SKIP
         plan.reason = "No %s keys in the PMM" % kind
         return plan
@@ -647,6 +987,9 @@ def plan_scene_part(kind, scene, project, settings, record, record_note, force, 
     plan.frame_range = track_range([keys])
     plan.settings, plan.legacy_settings, problems = scene_settings(kind, scene, settings, project)
     plan.warnings.extend(problems)
+    if focus_inputs is not None:
+        plan.frame_range, dependencies = focus_inputs
+        plan.fingerprint = digest_values(plan.fingerprint, dependencies)
     saved = record.get("parts", {}).get(kind) if record is not None else None
     if saved is not None:
         plan.before = (saved.get("keys"), saved.get("range"))
@@ -656,16 +999,128 @@ def plan_scene_part(kind, scene, project, settings, record, record_note, force, 
         return plan
     changed = saved is not None and saved.get("fingerprint") != plan.fingerprint
     decide(plan, saved, record_note, current, changed, False, "PMM %s keys changed" % kind, check_edits)
+    if kind == "aperture" and keys and plan.operation == SKIP:
+        rig = find_scene_rig(scene, "camera")
+        if rig is not None:
+            owner = rig[1].data
+            if not artist_aperture(owner) and not managed_driver(owner, fstop_driver(owner)):
+                plan.operation = UPDATE
+                plan.reason = "Studio aperture driver is missing"
     return plan
 
 
-def plan_scene(scene, project, settings, source, force, check_edits=True):
+def plan_extra_cameras(scene, project, settings, record, note, force, check_edits):
+    cameras = getattr(project, "extra_cameras", None)
+    if cameras is None or not settings.sync_camera or project.scene_error:
+        return {}
+    rigs = studio_camera_rigs(scene)
+    incoming = {camera.uid: camera for camera in cameras}
+    result = {}
+    for uid in sorted(incoming.keys() | rigs.keys()):
+        camera = incoming.get(uid)
+        keys = camera.keys if camera else []
+        name = "%s:%d" % (STUDIO_CAMERA_PART, uid)
+        saved = record.get("parts", {}).get(name) if record else None
+        if not keys and not (saved and saved.get("keys")):
+            continue
+        part = PartPlan(STUDIO_CAMERA_PART)
+        part.binding = (uid, camera)
+        part.exists = uid in rigs
+        if camera is not None:
+            part.destination = camera.name
+        elif part.exists:
+            part.destination = rigs[uid][1].name
+        else:
+            part.destination = str(uid)
+        part.keys = len(keys)
+        part.frame_range = track_range([keys])
+        part.fingerprint = digest_values(
+            camera.name if camera else "", camera.visible if camera else False, keys_fingerprint(keys, pack_camera_key)
+        )
+        part.settings, part.legacy_settings, _ = scene_settings(STUDIO_CAMERA_PART, scene, settings, project)
+        if saved:
+            part.before = (saved.get("keys"), saved.get("range"))
+        if force:
+            part.operation = UPDATE if part.exists else CREATE
+            part.reason = "Force Resync"
+        else:
+            current = scene_outputs(scene, name, not check_edits)
+            changed = saved is not None and saved.get("fingerprint") != part.fingerprint
+            decide(part, saved, note, current, changed, False, "Studio camera changed", check_edits)
+        result[name] = part
+    return result
+
+
+def dynamic_focus_inputs(scene, project, models, camera):
+    keys = project.focus_keys
+    relevant = []
+    tracked_with_display_keys = []
+    end = max(max(key.frame + key.transition for key in keys),
+              project.camera_keys[-1].frame if project.camera_keys else 0)
+    for model, item in zip(project.models, models, strict=True):
+        # A stage or prop can supply depth when no character or target does.
+        end = max(end, model.last_frame)
+        relevant.append((model.index, model.studio_kind, item.target_name, model.placement, model.visibility,
+                         [(name, part.fingerprint, part.settings) for name, part in item.parts.items()]))
+        if (model.studio_kind == "character" and model.studio_visible
+                and any(not key.visible for key in model.visibility)):
+            tracked_with_display_keys.append(model.index)
+    render = scene.render
+    projection = screen_dimensions(scene), render.pixel_aspect_x, render.pixel_aspect_y
+    dependencies = ("studio_screen_depth", camera.fingerprint, camera.settings, projection, relevant)
+    if tracked_with_display_keys:
+        # Refresh older focus clips whose subject lists were gated by VMD display keys.
+        dependencies += (("studio_display_key_tracking", tracked_with_display_keys),)
+    return (0, math.ceil(end)), dependencies
+
+
+def plan_projection(scene, project, camera_plan):
+    if not scene.mmd_bridge.sync_camera or project.scene_error or not project.camera_keys:
+        return None
+    rig = find_scene_rig(scene, "camera")
+    camera = rig[1] if rig else None
+    enabled = project.producer.startswith("nanoem ") and any(key.perspective for key in project.camera_keys)
+    managed = camera is not None and bridge_projection(camera) == "nanoem"
+    if not enabled and not managed:
+        return None
+    part = PartPlan("projection")
+    part.binding = enabled
+    part.exists = managed
+    part.destination = camera.name if camera is not None else PART_LABELS["projection"]
+    part.fingerprint = digest_values("nanoem orthographic projection", enabled)
+    if camera is not None and artist_projection(camera):
+        part.operation = SKIP
+        part.reason = "Artist orthographic scale takes precedence"
+        part.warnings.append(part.reason)
+    elif camera is None and not camera_plan.runs:
+        part.reason = "Camera projection has no usable camera"
+    elif managed and enabled and not camera_plan.runs and projection_matches(camera, scene):
+        part.operation = SKIP
+        part.reason = "Camera projection unchanged"
+    else:
+        part.operation = UPDATE if managed else CREATE
+        part.reason = "Apply nanoem orthographic framing" if enabled else "Restore MMD orthographic framing"
+    return part
+
+
+def plan_scene(scene, project, settings, source, force, check_edits=True, models=()):
     record = read_scene_record(settings, source)
     note = "PMM file changed" if record is None and settings.scene_record else "Not synced yet"
-    return {
+    parts = {
         kind: plan_scene_part(kind, scene, project, settings, record, note, force, check_edits)
         for kind in SCENE_KINDS
     }
+    projection = plan_projection(scene, project, parts["camera"])
+    if projection is not None:
+        parts["projection"] = projection
+    focus = project.focus_keys
+    if focus is not None and (focus or scene_outputs(scene, "focus", True)):
+        inputs = dynamic_focus_inputs(scene, project, models, parts["camera"]) if any(k.mode != "manual" for k in focus) else None
+        parts["focus"] = plan_scene_part("focus", scene, project, settings, record, note, force, check_edits, inputs)
+    if focus is not None and (aperture_keys(project) or scene_outputs(scene, "aperture", True)):
+        parts["aperture"] = plan_scene_part("aperture", scene, project, settings, record, note, force, check_edits)
+    parts.update(plan_extra_cameras(scene, project, settings, record, note, force, check_edits))
+    return parts
 
 
 # Identity of the PMM a record belongs to. Hashed: this goes into the .blend, and the
@@ -679,22 +1134,45 @@ def source_identity(settings):
 # so the two cannot disagree. force_keys limits a forced run to those rows. check_edits
 # off (a sync) hashes actions only where that changes what runs, so an unchanged sync
 # may not name an edited clip in the log; the preview keeps it on and names every one.
-def build_plan(scene, project, force=False, force_keys=(), check_edits=True):
+def build_plan(scene, project, force=False, force_keys=(), check_edits=True, bone_maps=None):
     settings = scene.mmd_bridge
     plan = SyncPlan()
     plan.factor = retime_factor(scene, settings)
     source = source_identity(settings)
     plan.source = source
     rows = {row.key: row for row in settings.targets}
+    studio_targets = {}
+    if any(any(p is not None for p in placement_parents(model)) for model in project.models):
+        for model in project.models:
+            row = rows.get(model_key(model))
+            root = row.target if row is not None else None
+            studio_targets[model.index] = (model, root if target_usable(root, scene) else None)
     claimed = {}
     memo = {}
+    parent_poses = {}
+    base_scale = current_scale(settings)
+
+    def saved_parent_poses(parent):
+        if parent.index not in parent_poses:
+            root, _mapping = resolve_target(parent, rows.get(model_key(parent)), scene)
+            armature = find_armature(root) if root is not None else None
+            poses = {}
+            if armature is not None:
+                table, aliases, _ = bone_mapping(armature, parent.name_addressed, bone_maps)
+                _, poses = hidden_playback(parent, root, armature, table, aliases, settings)
+            parent_poses[parent.index] = poses
+        return parent_poses[parent.index]
+
     for model in project.models:
         key = model_key(model)
         forced = force or key in force_keys
         parent_motion = None
         if settings.sync_model_constraints:
-            parent_motion = lambda model=model: outside_parent_motion(model, project.models, memo)
-        item = plan_model(model, rows.get(key), scene, settings, source, forced, check_edits, parent_motion, memo)
+            parent_motion = lambda model=model: outside_parent_motion(model, project.models, memo, saved_parent_poses)
+        item = plan_model(model, rows.get(key), scene, settings, source, forced, check_edits,
+                          parent_motion, memo, studio_targets, bone_maps, base_scale=base_scale)
+        if item.selected:
+            parent_poses[model.index] = item.saved_poses
         if item.selected and item.target_name:
             claimed.setdefault(item.target_name, []).append(item)
         plan.items.append(item)
@@ -705,5 +1183,5 @@ def build_plan(scene, project, force=False, force_keys=(), check_edits=True):
                 item.warnings.append(
                     "%d PMM models share the target '%s'" % (len(sharing), item.target_name)
                 )
-    plan.scene = plan_scene(scene, project, settings, source, force, check_edits)
+    plan.scene = plan_scene(scene, project, settings, source, force, check_edits, plan.items)
     return plan

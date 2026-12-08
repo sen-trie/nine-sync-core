@@ -10,20 +10,24 @@ from .. import hooks
 from ..common.addon import addon_version
 from ..common.constants import PMM_FPS
 from ..common.logger import log
-from ..common.scene_utils import model_key, redraw_all, scene_fps
+from ..common.scene_utils import find_armature, model_key, redraw_all, scene_fps
 from ..common.timing import begin_timings, finish_timings, phase
-from ..pmm import PmmError, parse_pmm
-from .analysis import clear_analysis, content_digest, parsed_copy
+from ..pmm import PmmError, SIGNATURE
+from ..project_readers import format_label, read_external_project, read_pmm, read_source, resolve_reference_paths
+from .analysis import clear_analysis, content_digest
 from .audio import describe_audio, import_audio
 from .model_import import sync_target
+from .frames import restore_scene_frame
 from .motion import outside_parent_order
+from .rigging.grants import batch_partial_grants
 from .outside_parent import live_bindings
-from .plan import BLOCKED, PART_LABELS, build_plan, parse_checked, vmd_bone_table
+from .plan import BLOCKED, PART_LABELS, build_plan, vmd_bone_table
 from .hook_phase import hook_steps
 from .progress import SyncProgress, note_progress
 from .retime import retime_factor, retime_project
 from .scale import current_scale
 from .scene_elements import import_scene_elements
+from .setup import bind_pmx_sdef
 from .sync_state import upgrade_scene_settings, upgrade_settings
 from .targets import refresh_targets
 from .tempfiles import sweep_stale_temp
@@ -63,7 +67,7 @@ class SyncRun:
 
 
 # Logs size, mtime and a content hash of the PMM, and warns when the content equals
-# the previous sync's. That is the usual 'forgot to save in MMD' cause. Returns the hash.
+# the previous sync's. That is the usual 'forgot to save in MMD' cause.
 def log_file_state(path, data):
     digest = content_digest(data)
     stat = os.stat(path)
@@ -78,7 +82,6 @@ def log_file_state(path, data):
             "PMM content is unchanged since the previous sync attempt (save in MMD if you expected new data)"
         )
     _last_sync["digest"] = digest
-    return digest
 
 
 # Logs the first camera and light keys, to check them against MMD without a
@@ -86,7 +89,7 @@ def log_file_state(path, data):
 def log_scene_keys(project):
     for key in project.camera_keys[:40]:
         log.info(
-            "PMM camera key f=%d position=(%.2f, %.2f, %.2f) angle_deg=(%.2f, %.2f, %.2f) distance=%.2f fov=%d follow=(model %d, bone %d)",
+            "PMM camera key f=%d position=(%.2f, %.2f, %.2f) angle_deg=(%.2f, %.2f, %.2f) distance=%.2f fov=%.6g follow=(model %d, bone %d)",
             key.frame,
             *key.look_at,
             *(math.degrees(v) for v in key.angle),
@@ -111,6 +114,11 @@ def hook_context(scene, project, path, settings, run=None):
     for item in settings.targets:
         if item.target is not None:
             targets[item.key] = item.target
+    # FX releases before external project support look up model links using
+    # the original PMM slot-and-name key.
+    for model in project.models:
+        if getattr(model, "source_id", "") and model.source_id in targets:
+            targets["%d:%s" % (model.index, model.name)] = targets[model.source_id]
     return types.SimpleNamespace(
         scene=scene,
         project=project,
@@ -150,7 +158,7 @@ def log_parts(entry):
 
 
 # Executes one plan entry; the plan already decided what runs.
-def apply_entry(run, entry, row, model, settings):
+def apply_entry(run, entry, row, model, settings, bone_maps=None):
     if not entry.selected:
         log.info("skip '%s': disabled", entry.pmm_name)
         return
@@ -172,7 +180,7 @@ def apply_entry(run, entry, row, model, settings):
             run.skipped += 1
             mark_unchanged(row, entry)
         return
-    if sync_target(row, model, settings, entry):
+    if sync_target(row, model, settings, entry, bone_maps):
         run.imported += 1
         run.synced += 1
         run.keys += sum(entry.parts[name].keys for name in entry.run_parts)
@@ -194,16 +202,20 @@ def sync_steps(scene, run):
     sweep_stale_temp()
     yield from run.tick(0.02, iface_("Reading PMM"))
     with phase("read"):
-        with open(path, "rb") as handle:
-            data = handle.read()
-    digest = log_file_state(path, data)
+        data = read_source(path)
     yield from run.tick(0.05, iface_("Parsing PMM"))
     with phase("parse"):
-        project = parsed_copy(digest)
-        if project is None:
-            project = parse_checked(data, parse_pmm)
+        if data.startswith(SIGNATURE):
+            log_file_state(path, data)
+            project = read_pmm(data)
+            resolve_reference_paths(project, path)
         else:
-            log.info("PMM unchanged since the preview read it; its parse is reused")
+            project = read_external_project(path, data)
+            log.info("Read %s, manifest hash %s, %d external dependencies",
+                     format_label(project), project.source_digest or content_digest(data),
+                     len(project.dependencies))
+        for warning in project.diagnostics:
+            log.warning("%s", warning)
     run.total = len(project.models)
     settings.pmm_accessory_count = len(project.accessories)
     factor = retime_factor(scene, settings)
@@ -225,8 +237,18 @@ def sync_steps(scene, run):
         "auto from model" if settings.auto_scale else "manual",
     )
     yield from run.tick(0.08, iface_("Checking for changes"))
+    bone_maps = {}
     with phase("plan"):
-        plan = build_plan(scene, project, run.force, run.force_keys, check_edits=False)
+        plan = build_plan(scene, project, run.force, run.force_keys, check_edits=False, bone_maps=bone_maps)
+    grant_arms = set()
+    for entry in plan.items:
+        if entry.repair_grants and {"motion", "rotation_grants"}.intersection(entry.run_parts):
+            root = bpy.data.objects.get(entry.target_name)
+            armature = find_armature(root) if root is not None else None
+            if armature is not None:
+                grant_arms.add(armature)
+    if len(grant_arms) > 1 and bpy.context.scene == scene:
+        batch_partial_grants(grant_arms)
     rows = {row.key: row for row in settings.targets}
     by_key = {model_key(m): m for m in project.models}
     # Parents before the models whose solved bones are bound to them; otherwise the plan's
@@ -240,7 +262,11 @@ def sync_steps(scene, run):
         row = rows.get(entry.key)
         model = by_key.get(entry.key)
         if row is not None and model is not None:
-            apply_entry(run, entry, row, model, settings)
+            if entry.selected and not entry.reason and bpy.context.scene == scene:
+                root = row.target
+                if root is not None and root.get("ninesync_pmx_path", "").lower().endswith(".pmx"):
+                    bind_pmx_sdef(root)
+            apply_entry(run, entry, row, model, settings, bone_maps)
     yield from run.tick(0.82, iface_("Updating camera and light"))
     with phase("camera_light"):
         upgrade_scene_settings(settings, plan.source, plan.scene)
@@ -264,7 +290,7 @@ def sync_steps(scene, run):
     except Exception as error:
         log.error("audio failed: %s\n%s", error, traceback.format_exc())
     yield from run.tick(0.98, iface_("Finalizing"))
-    scene.frame_set(scene.frame_current)
+    restore_scene_frame(scene, scene.frame_current, scene.frame_subframe)
     log.info(
         "sync done: %d item(s) imported, %d model(s) synced, %d unchanged, %d blocked, %d model(s) in PMM",
         run.imported,
@@ -325,7 +351,7 @@ class SyncDriver:
             done = self.run.synced + self.run.skipped
             settings.status = rpt_("Cancelled after %d of %d model(s)") % (done, self.run.total)
             log.info("sync cancelled after %d model(s)", done)
-            self.scene.frame_set(self.scene.frame_current)
+            restore_scene_frame(self.scene, self.scene.frame_current, self.scene.frame_subframe)
         except (PmmError, OSError) as error:
             log.error("PMM read failed: %s", error)
             settings.status = rpt_("PMM read failed: %s") % error

@@ -33,5 +33,7 @@ class MMDBRIDGE_PT_options(Panel):
         row.prop(settings, "scale")
         layout.prop(settings, "uv_morphs")
         layout.prop(settings, "sync_visibility")
+        if settings.filepath.lower().endswith((".nmm", ".nma")):
+            layout.prop(settings, "nanoem_match_pmm_visibility")
         layout.prop(settings, "sync_model_constraints")
         layout.prop(settings, "use_physics_vmd")
