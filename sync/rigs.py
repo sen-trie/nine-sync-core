@@ -1,11 +1,12 @@
 import bpy
 
-from ..common.constants import CAMERA_COLLECTION, LIGHT_COLLECTION
+from ..common.constants import CAMERA_COLLECTION, LIGHT_COLLECTION, STUDIO_CAMERA_COLLECTION, STUDIO_CAMERA_UID
 from ..common.logger import log
 from ..common.scene_utils import (
     child_of_type,
     ensure_collection,
     find_rig_root,
+    find_scene_collection,
     move_to_collection,
 )
 from .mmd_tools_link import mmd_module
@@ -33,6 +34,28 @@ def rig_needs_rebuild(root, scale):
     return abs(float(root.get("mmd_bridge_scale", -1.0)) - scale) > 1e-9
 
 
+def create_camera_rig(collection, object_name, data_name, scale):
+    camera = bpy.data.objects.new(object_name, bpy.data.cameras.new(data_name))
+    collection.objects.link(camera)
+    rig = mmd_module("core.camera").MMDCamera.convertToMMDCamera(camera, scale=scale)
+    root = rig.object()
+    root["mmd_bridge_scale"] = scale
+    move_to_collection(root, collection)
+    return root, camera
+
+
+def studio_camera_rigs(scene):
+    collection = find_scene_collection(scene, STUDIO_CAMERA_COLLECTION)
+    if collection is None:
+        return {}
+    return {
+        root[STUDIO_CAMERA_UID]: (root, camera)
+        for root in collection.objects
+        if STUDIO_CAMERA_UID in root
+        and (camera := child_of_type(root, "CAMERA")) is not None
+    }
+
+
 # Finds or creates the mmd_tools camera rig in the bridge's collection, rebuilding
 # it when the scale changed. Rebuilding deletes the rig and its keys, so only a sync,
 # which rewrites them anyway, should ask for it.
@@ -49,15 +72,7 @@ def ensure_camera_rig(scene, settings, rebuild=True):
         remove_rig(root)
         root = None
     if root is None:
-        camera_object = bpy.data.objects.new(
-            "MMD_Camera_cam", bpy.data.cameras.new("MMD_Camera")
-        )
-        collection.objects.link(camera_object)
-        rig = mmd_module("core.camera").MMDCamera.convertToMMDCamera(
-            camera_object, scale=current_scale(settings)
-        )
-        root = rig.object()
-        root["mmd_bridge_scale"] = scale
+        root, _camera = create_camera_rig(collection, "MMD_Camera_cam", "MMD_Camera", scale)
         log.info(
             "created MMD camera rig '%s' in collection '%s'",
             root.name,

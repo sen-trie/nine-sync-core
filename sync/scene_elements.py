@@ -4,18 +4,23 @@ from ..common.animation import (
     clear_bridge_nla,
     collect_owners,
     frame_span,
+    is_bridge_action,
     purge_actions,
     reset_animation,
     restore_points,
     snapshot_outside,
     tag_actions,
 )
-from ..common.constants import ACTION_PREFIX
+from ..common.constants import ACTION_PREFIX, CAMERA_APERTURE_TRACK, CAMERA_FOCUS_TRACK, STUDIO_CAMERA_PART
 from ..common.logger import log
 from .camera import import_camera
+from .camera_channels.camera_aperture import import_camera_aperture
+from .camera_channels.camera_focus import import_camera_focus
+from .camera_channels.camera_projection import apply_projection
 from .light import import_light
 from .plan import BLOCKED
 from .rigs import ensure_camera_rig, ensure_light_rig
+from .mmdx12.studio_cameras import import_studio_camera
 from .sync_state import find_scene_rig, forget_scene_part, write_scene_part
 
 
@@ -31,7 +36,7 @@ def log_first_keys(project, plan):
     if camera is not None and camera.runs:
         first = project.camera_keys[0]
         log.info(
-            "first camera key: frame=%d distance=%.3f look_at=%s angle=%s fov=%d parent=(%d,%d) perspective_raw=%d",
+            "first camera key: frame=%d distance=%.3f look_at=%s angle=%s fov=%.6g parent=(%d,%d) perspective_raw=%d",
             first.frame,
             first.distance,
             tuple(round(v, 3) for v in first.look_at),
@@ -55,17 +60,32 @@ def log_first_keys(project, plan):
 # Rebuilds one element. Like models, it saves the user's keys outside the PMM span
 # first and restores them afterwards. Only this element's IDs are reset, and only its
 # own unused actions are purged, so the other element's animation is never touched.
-def rebuild_element(scene, project, settings, kind):
+def rebuild_element(scene, project, settings, kind, previous_span=None):
     ensure_rig, attribute, base, importer = ELEMENTS[kind]
     root, child = ensure_rig(scene, settings)
     owners = collect_owners([root, child])
+    artist_camera_data = None
+    if kind == "camera" and (anim := child.data.animation_data) is not None:
+        if anim.action is not None and not is_bridge_action(anim.action):
+            artist_camera_data = (anim, anim.action, anim.action_slot)
+            owners.remove(child.data)
     low, high = frame_span(k.frame for k in getattr(project, attribute))
+    if previous_span is not None:
+        low, high = min(low, previous_span[0]), max(high, previous_span[1])
     kept = snapshot_outside(owners, low, high)
     log.info("%s: keeping keys outside the PMM span on %d curve(s)", kind, len(kept))
-    clear_bridge_nla(owners)
+    keep = (CAMERA_FOCUS_TRACK, CAMERA_APERTURE_TRACK) if kind == "camera" else ()
+    clear_bridge_nla(owners, keep=keep)
     reset_animation([root, child])
     purge_actions(ACTION_PREFIX + base)
-    importer(scene, project, settings)
+    try:
+        importer(scene, project, settings)
+    finally:
+        if artist_camera_data is not None:
+            anim, action, slot = artist_camera_data
+            anim.action = action
+            if slot is not None:
+                anim.action_slot = slot
     restored = restore_points(kept)
     tag_actions(owners, base)
     log.info("%s: restored %d preserved key(s)", kind, restored)
@@ -96,10 +116,7 @@ def import_scene_elements(scene, project, settings, plan):
     )
     log_first_keys(project, plan.scene)
     done = 0
-    for kind in ELEMENTS:
-        part = plan.scene.get(kind)
-        if part is None:
-            continue
+    for kind, part in plan.scene.items():
         level = log.warning if part.operation == BLOCKED else log.info
         level("plan %s: %s -> %s (%s)", kind, part.operation, part.destination, part.reason)
         for warning in part.warnings:
@@ -107,7 +124,23 @@ def import_scene_elements(scene, project, settings, plan):
         if not part.runs:
             continue
         try:
-            rebuild_element(scene, project, settings, kind)
+            if kind == "focus":
+                import_camera_focus(scene, project, settings, part)
+            elif kind == "aperture":
+                import_camera_aperture(scene, project, settings)
+            elif kind == "projection":
+                rig = find_scene_rig(scene, "camera")
+                if rig is None:
+                    raise RuntimeError("Camera projection has no usable camera")
+                apply_projection(rig[1], scene, part.binding)
+            elif part.part == STUDIO_CAMERA_PART:
+                import_studio_camera(scene, settings, part)
+            else:
+                previous_span = part.before[1] if part.before else None
+                if previous_span and previous_span[0] < 0:
+                    rebuild_element(scene, project, settings, kind, previous_span)
+                else:
+                    rebuild_element(scene, project, settings, kind)
         except Exception as error:
             log.error("%s failed: %s\n%s", kind, error, traceback.format_exc())
             forget_scene_part(settings, kind)

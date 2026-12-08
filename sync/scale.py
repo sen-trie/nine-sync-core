@@ -2,12 +2,25 @@ from ..common.constants import UNIT_SCALE
 from .targets import target_usable
 
 
+PLACEMENT_KEY = "ninesync_studio_placement"
+PLACEMENT_SCALE_KEY = "ninesync_studio_placement_scale"
+PLACEMENT_PARENT_CONSTRAINT = "NineSync Studio Parent"
+PLACEMENT_ROTATION_MODE = "ninesync_studio_placement_rotation_mode"
+
+
+def studio_instance_scale(root):
+    if PLACEMENT_ROTATION_MODE in root or root.constraints.get(PLACEMENT_PARENT_CONSTRAINT) is not None:
+        return sum(abs(v) for v in root.matrix_world.to_scale()) / 3.0
+    return root.get(PLACEMENT_SCALE_KEY, 1.0)
+
+
 # Import scale for motion. With Auto Scale it follows the first usable model's root
 # empty (display size * 0.2), so motion matches how that model was imported.
 def current_scale(settings):
     if settings.auto_scale:
+        scene = getattr(settings, "id_data", None)
         for item in settings.targets:
-            if item.enabled and target_usable(item.target):
+            if item.enabled and target_usable(item.target, scene):
                 size = getattr(item.target, "empty_display_size", 0.0)
                 if size > 0.0:
                     return size * 0.2
@@ -19,11 +32,11 @@ def current_scale(settings):
 # metres and enlarged to MMD units, say) needs the import scale divided by that
 # scale, or every bone location comes out that many times too large. An unscaled
 # armature gets the plain scale.
-def model_scale(settings, armature):
-    scale = current_scale(settings)
+def model_scale(settings, armature, instance_scale=1.0, *, base_scale=None):
+    scale = current_scale(settings) if base_scale is None else base_scale
     if armature is None:
         return scale
-    factor = sum(abs(v) for v in armature.matrix_world.to_scale()) / 3.0
+    factor = sum(abs(v) for v in armature.matrix_world.to_scale()) / (3.0 * abs(instance_scale or 1.0))
     if factor < 1e-6 or abs(factor - 1.0) < 1e-4:
         return scale
     return scale / factor

@@ -53,6 +53,16 @@ def sequence_strips(editor):
     return strips
 
 
+def update_source_audio(strip, values):
+    updated = False
+    for attribute, value, source_key in values:
+        if value is not None and strip.get(source_key) != value:
+            setattr(strip, attribute, value)
+            strip[source_key] = value
+            updated = True
+    return updated
+
+
 # Adds the PMM's audio as a sound strip at frame 0, the same as MMD. A strip already
 # pointing at the same file is left alone so manual repositioning survives.
 def import_audio(scene, project, settings):
@@ -68,6 +78,12 @@ def import_audio(scene, project, settings):
             project.audio_path,
         )
         return False
+    offset = getattr(project, "audio_offset", None)
+    start_frame = round(offset * scene_fps(scene)) if offset is not None else 0
+    source_values = (
+        ("frame_start", start_frame if offset is not None else None, "ninesync_source_audio_start"),
+        ("volume", getattr(project, "audio_volume", None), "ninesync_source_audio_volume"),
+    )
     editor = scene.sequence_editor or scene.sequence_editor_create()
     strips = sequence_strips(editor)
     existing = next((s for s in strips if s.name == AUDIO_STRIP_NAME), None)
@@ -79,20 +95,18 @@ def import_audio(scene, project, settings):
             else ""
         )
         if current == os.path.normcase(os.path.abspath(path)):
-            log.info(
-                "audio strip '%s' already uses %s; position left as is",
-                existing.name,
-                path,
-            )
+            if not update_source_audio(existing, source_values):
+                log.info("audio strip '%s' already uses %s", existing.name, path)
             return True
         strips.remove(existing)
     channel = max((s.channel for s in strips), default=0) + 1
-    strips.new_sound(
-        name=AUDIO_STRIP_NAME, filepath=path, channel=channel, frame_start=0
+    strip = strips.new_sound(
+        name=AUDIO_STRIP_NAME, filepath=path, channel=channel, frame_start=start_frame
     )
+    update_source_audio(strip, source_values)
     if hasattr(scene, "use_audio_scrub"):
         scene.use_audio_scrub = True
-    log.info("audio strip added on channel %d at frame 0: %s", channel, path)
+    log.info("audio strip added on channel %d at frame %d: %s", channel, start_frame, path)
     if fps_differs(scene) and not settings.retime_fps:
         log.warning(
             "scene is %.3f fps and retiming is off, so animation and audio will drift apart",

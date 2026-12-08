@@ -4,12 +4,13 @@ import json
 import types
 from array import array
 
-from ..common.animation import collect_owners, iter_fcurves, strips_using
-from ..common.constants import CAMERA_COLLECTION, LIGHT_COLLECTION
+from ..common.animation import collect_owners, is_bridge_action, iter_fcurves, strips_using
+from ..common.constants import CAMERA_APERTURE_TRACK, CAMERA_COLLECTION, CAMERA_FOCUS_TRACK, LIGHT_COLLECTION, STUDIO_CAMERA_PART
 from ..common.logger import log
 from ..common.scene_utils import child_of_type, find_rig_root, find_scene_collection
-from .clips import clip_track_names, find_bridge_clip_any, primary_key_owner
+from .clips import clip_track_names, find_bridge_clip, find_bridge_clip_any, primary_key_owner
 from .mmd_tools_link import mmd_tools_installed, mmd_tools_modules
+from .rigs import studio_camera_rigs
 from .visibility import find_visibility_action
 
 
@@ -166,13 +167,16 @@ def write_parts(row, entry, layout, settings, label, names):
     parts = record.setdefault("parts", {})
     for name in names:
         planned = entry.parts[name]
+        outputs = part_outputs(row, layout, name, label)
+        if not planned.keys:
+            outputs = [output for output in outputs if output["action"]]
         parts[name] = {
             "fingerprint": planned.fingerprint,
             "settings": planned.settings,
             "keys": planned.keys,
             "range": planned.frame_range,
             "tracks": planned.tracks,
-            "outputs": part_outputs(row, layout, name, label),
+            "outputs": outputs,
         }
     row.sync_record = json.dumps(record, sort_keys=True, ensure_ascii=False)
 
@@ -236,11 +240,28 @@ def find_scene_rig(scene, kind):
 
 # What a camera or light import writes: the active action of each rig ID that has one.
 def scene_outputs(scene, kind, lazy=False):
+    if kind == "projection":
+        return []  # Projection owns a driver, checked directly by its plan.
+    if kind.startswith(STUDIO_CAMERA_PART + ":"):
+        uid = int(kind.split(":", 1)[1])
+        rig = studio_camera_rigs(scene).get(uid, ())
+        return [output_entry(obj, action, lazy) for obj in rig
+                if (action := active_action(obj)) is not None]
+    if kind in {"focus", "aperture"}:
+        camera_rig = find_scene_rig(scene, "camera")
+        if camera_rig is None:
+            return []
+        camera_data = camera_rig[1].data
+        track = CAMERA_FOCUS_TRACK if kind == "focus" else CAMERA_APERTURE_TRACK
+        clip = find_bridge_clip(camera_data, track)
+        return [output_entry(camera_data, clip, lazy)] if clip is not None else []
     rig = find_scene_rig(scene, kind)
     if rig is None:
         return []
     owners = collect_owners(list(rig))
-    return [output_entry(o, active_action(o), lazy) for o in owners if active_action(o) is not None]
+    return [output_entry(owner, action, lazy) for owner in owners
+            if (action := active_action(owner)) is not None
+            and (kind != "camera" or owner != rig[1].data or is_bridge_action(action))]
 
 
 # The camera and light record. It sits on the scene settings, like the model records sit

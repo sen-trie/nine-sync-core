@@ -1,6 +1,8 @@
-from mathutils import Matrix
+from math import radians
 
-from ..common.animation import describe_action, iter_fcurves
+from mathutils import Matrix, Vector
+
+from ..common.animation import describe_action, find_fcurve, iter_fcurves, offset_active_keys
 from ..common.constants import ACTION_PREFIX, FOLLOW_PREFIX, TEMP_PREFIX
 from ..common.logger import log
 from ..common.scene_utils import find_armature, model_key, pose_bone_name
@@ -130,24 +132,64 @@ def apply_follow(root, project, plan, settings):
         )
 
 
-# Camera keys go through a temp VMD that mmd_tools turns into rig animation, then
-# the follow constraints are applied.
-def import_camera(scene, project, settings):
-    root, camera = ensure_camera_rig(scene, settings)
-    data = build_scene_vmd(project.camera_keys)
+def apply_exact_fov(root, keys):
+    """Restore fractional project FOV values and their incoming Bézier curves."""
+    if not any(key.fov != round(key.fov) for key in keys):
+        return
+    curve = find_fcurve(root, "mmd_camera.angle", 0)
+    points = curve.keyframe_points
+    # Use the generated Blender frame times and keep MMD Tools' constant cuts.
+    # Rebuild the handles from the source because an integer VMD can turn a
+    # fractional segment into a flat one and discard its easing.
+    ordered = sorted(keys, key=lambda key: key.frame)
+    for point, key in zip(points, ordered, strict=True):
+        point.co.y = radians(key.fov)
+    for previous, point, key in zip(points[:-1], points[1:], ordered[1:], strict=True):
+        x1, y1, x2, y2 = key.interpolation[20:24]
+        delta = point.co - previous.co
+        if abs(delta.y) < 1e-4 or (x1 == y1 and x2 == y2):
+            x1, y1, x2, y2 = 20, 20, 107, 107
+        previous.handle_right = previous.co + Vector((delta.x * x1 / 127, delta.y * y1 / 127))
+        point.handle_left = previous.co + Vector((delta.x * x2 / 127, delta.y * y2 / 127))
+    points[0].handle_left.y = points[0].co.y
+    points[-1].handle_right.y = points[-1].co.y
+    curve.update()
+
+
+def import_camera_track(root, camera, keys, settings, action_name):
+    frame_offset = max(0, -keys[0].frame) if keys else 0
+    data = build_scene_vmd(keys, frame_offset)
     tmp_path = write_temp_vmd(data, TEMP_PREFIX + "camera_")
     try:
         run_importer(
             tmp_path,
             current_scale(settings),
             [camera],
-            ACTION_PREFIX + "Scene",
+            action_name,
             True,
         )
     finally:
         remove_file(tmp_path)
+    if frame_offset:
+        for obj in (root, camera):
+            offset_active_keys(obj, -frame_offset)
+            anim = obj.animation_data
+            for curve in iter_fcurves(anim.action, anim.action_slot):
+                if curve.data_path == "mmd_camera.is_perspective":
+                    continue
+                for point in curve.keyframe_points:
+                    if point.co.x < 0:
+                        point.interpolation = "LINEAR"
+    apply_exact_fov(root, keys)
     describe_action("camera root", root)
     describe_action("camera distance", camera)
+
+
+# Camera keys go through a temp VMD that mmd_tools turns into rig animation, then
+# the follow constraints are applied.
+def import_camera(scene, project, settings):
+    root, camera = ensure_camera_rig(scene, settings)
+    import_camera_track(root, camera, project.camera_keys, settings, ACTION_PREFIX + "Scene")
     apply_follow(root, project, resolve_follow(project, settings), settings)
     if scene.camera != camera:
         scene.camera = camera
