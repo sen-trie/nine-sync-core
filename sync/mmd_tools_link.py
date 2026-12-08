@@ -3,11 +3,14 @@ import importlib
 import inspect
 import logging
 import sys
+from functools import lru_cache
 from bpy.app.translations import pgettext_iface as iface_, pgettext_n as n_
+from mathutils import Vector
 
 from ..common.constants import MMD_TOOLS_URL
 from ..common.logger import log
-from .frames import internal_frames
+from ..common.timing import PROFILE_DETAIL, count, detail_phase
+from .frames import internal_frames, restore_scene_frame
 
 
 # Oldest mmd_tools this bridge is tested against. mmd_tools is a separate extension that the user installs
@@ -161,6 +164,79 @@ class CollectHandler(logging.Handler):
             self.summary.append(message)
 
 
+def use_cached_curve_lookup(importer, importer_module):
+    # MMD Tools 4.5.14 searches for a curve both in its importer and in its
+    # compatibility writer. Use the same channel bag for known-new curves.
+    attr = "_VMDImporter__get_or_create_fcurve"
+    original = getattr(importer, attr, None)
+    compat = getattr(importer_module, "action_compat", None)
+    create = getattr(compat, "new_fcurve", None)
+    access = getattr(compat, "get_action_fcurves", None)
+    if original is None or create is None:
+        return
+    curves_by_action = {}
+
+    def get_or_create(action, data_path, index, action_group_name="", id_type="OBJECT"):
+        cached = curves_by_action.get(action)
+        if cached is None:
+            wrapper = access(action) if access is not None else None
+            get_channelbag = getattr(wrapper, "_get_channelbag", None)
+            channelbag = get_channelbag(ensure=True, id_type=id_type) if get_channelbag is not None else None
+            existing = channelbag.fcurves if channelbag is not None else action.fcurves
+            curves = {(curve.data_path, curve.array_index) for curve in existing}
+            cached = curves_by_action[action] = (channelbag, curves)
+        channelbag, curves = cached
+        key = (data_path, index)
+        if key in curves:
+            return original(action, data_path, index, action_group_name, id_type)
+        if channelbag is not None:
+            try:
+                curve = channelbag.fcurves.new(data_path, index=index, group_name=action_group_name)
+            except RuntimeError:
+                # The compatibility writer handles a curve created outside this lookup.
+                pass
+            else:
+                curves.add(key)
+                return curve
+        curve = create(action, data_path, index=index, group_name=action_group_name, id_type=id_type)
+        curves.add(key)
+        return curve
+
+    setattr(importer, attr, get_or_create)
+
+
+@lru_cache(maxsize=2048)
+def flat_handle_offsets(width):
+    # Store offsets with the same float precision as the original Vector math.
+    return tuple(Vector((width * 20 / 127.0, width * 107 / 127.0)))
+
+
+def set_vmd_interpolation(bezier, previous, current):
+    """Match MMD Tools 4.5.14 while reusing offsets on flat VMD channels."""
+    previous.interpolation = "BEZIER"
+    previous.handle_right_type = "FREE"
+    current.handle_left_type = "FREE"
+    start = previous.co
+    end = current.co
+    start_x, start_y = start
+    end_x, end_y = end
+    dy = end_y - start_y
+    # VMD keys are integral. This bound keeps their time difference exactly
+    # representable in Blender's float vectors, even across frame zero.
+    if start_y == end_y and abs(start_x) <= 2**23 and abs(end_x) <= 2**23:
+        right, left = flat_handle_offsets(end_x - start_x)
+        height = start_y + dy
+        previous.handle_right = (start_x + right, height)
+        current.handle_left = (start_x + left, height)
+        return
+    dx, dy = end - start
+    x1, y1, x2, y2 = bezier
+    if abs(dy) < 1e-4 or (x1 == y1 and x2 == y2):
+        x1, y1, x2, y2 = 20, 20, 107, 107
+    previous.handle_right = start + Vector((dx * x1 / 127.0, dy * y1 / 127.0))
+    current.handle_left = start + Vector((dx * x2 / 127.0, dy * y2 / 127.0))
+
+
 # Drives mmd_tools' VMDImporter directly instead of the operator, so one VMD can be
 # assigned to several objects. Constructor arguments are filtered by signature to
 # tolerate mmd_tools versions that differ. Root logging is swapped for a collector
@@ -181,7 +257,7 @@ def run_importer(tmp_path, scale, targets, action_name, detect_changes, bone_map
     )
     accepted = inspect.signature(importer_mod.VMDImporter.__init__).parameters
     scene = bpy.context.scene
-    original_frame = scene.frame_current
+    original_frame = (scene.frame_current, scene.frame_subframe)
     root_logger = logging.getLogger()
     previous_level = root_logger.level
     previous_handlers = list(root_logger.handlers)
@@ -193,24 +269,43 @@ def run_importer(tmp_path, scale, targets, action_name, detect_changes, bone_map
     try:
         # The frame is parked at 0 for the importer; FX's frame handler must not treat that as user navigation.
         with internal_frames():
-            scene.frame_current = 0
-            importer = importer_mod.VMDImporter(
-                **{k: v for k, v in wanted.items() if k in accepted}
-            )
-            assign_params = inspect.signature(importer.assign).parameters
+            if original_frame != (0, 0.0):
+                with detail_phase("importer_frame_zero", action_name):
+                    if original_frame[1]:
+                        scene.frame_set(0)
+                    else:
+                        scene.frame_current = 0
+                if PROFILE_DETAIL:
+                    count("importer_frame_writes")
+            with detail_phase("importer_construct", action_name):
+                importer = importer_mod.VMDImporter(
+                    **{k: v for k, v in wanted.items() if k in accepted}
+                )
+                if bone_mapper is not None and mmd_tools_version_tuple() == (4, 5, 14):
+                    use_cached_curve_lookup(importer, importer_mod)
+                    if hasattr(importer, "_VMDImporter__setInterpolation"):
+                        importer._VMDImporter__setInterpolation = set_vmd_interpolation
+            accepts_action = "action_name" in inspect.signature(importer.assign).parameters
             for obj in targets:
                 log.debug("assign -> %s (%s)", obj.name, obj.type)
-                if "action_name" in assign_params:
-                    importer.assign(obj, action_name)
-                else:
-                    importer.assign(obj)
+                with detail_phase("importer_assign_" + obj.type.lower(), action_name + "/" + obj.name):
+                    if accepts_action:
+                        importer.assign(obj, action_name)
+                    else:
+                        importer.assign(obj)
     finally:
         root_logger.removeHandler(collector)
         for handler in previous_handlers:
             root_logger.addHandler(handler)
         root_logger.setLevel(previous_level)
-        with internal_frames():
-            scene.frame_current = original_frame
+        if (scene.frame_current, scene.frame_subframe) != original_frame:
+            with internal_frames(), detail_phase("importer_frame_restore", action_name):
+                if scene.frame_subframe or original_frame[1]:
+                    restore_scene_frame(scene, *original_frame)
+                else:
+                    scene.frame_current = original_frame[0]
+            if PROFILE_DETAIL:
+                count("importer_frame_writes")
     for line in collector.summary:
         log.info("mmd_tools: %s", line)
     if collector.warnings:
