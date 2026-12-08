@@ -30,6 +30,8 @@ def _redact_roots():
         parts = tuple(p for p in re.split(r"[\\/]+", raw) if p)
         if len(parts) < 2:
             continue
+        if raw.startswith(("/", "\\")):
+            parts = ("", *parts)
         key = [x.lower() for x in parts] if os.name == "nt" else list(parts)
         if any(key[: len(r)] == r for r, _ in kept):
             continue

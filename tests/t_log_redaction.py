@@ -2,6 +2,7 @@ import importlib
 import os
 import sys
 import tempfile
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from support import Checks, load, stage
@@ -39,6 +40,11 @@ checks.check("several paths in one message", redact("a C:/Users/ab/p b C:/Users/
 checks.check("no home path unchanged", redact("frame 12 done", roots) == "frame 12 done")
 checks.check("no roots unchanged", redact("C:/Users/ab/x", ()) == "C:/Users/ab/x")
 checks.check("empty text", redact("", roots) == "")
+checks.check("POSIX root includes its leading slash", redact("open /home/ab/x.pmm", (unix,)) == "open ~/x.pmm")
+checks.check("POSIX root is anchored", redact("open /mnt/home/ab/x.pmm", (unix,)) == "open /mnt/home/ab/x.pmm")
+with patch.object(os.path, "expanduser", return_value="/home/runner"):
+    checks.check("POSIX home produces the same token as Windows",
+                 logger.redact_home("sync start: /home/runner/x.pmm") == "sync start: ~/x.pmm")
 if nt:
     checks.check("case-insensitive on Windows", redact("c:/users/AB/x", roots) == "~/x")
 
