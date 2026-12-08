@@ -14,7 +14,7 @@ import time
 # Blender process. Variants are interleaved ABBA so drift hits all of them alike.
 #   python -I tests/perf/run_bench.py --blender BLENDER --mmd-tools DIR --out DIR
 #       --variant b0=b0.zip [--variant p0a=p0a.zip ...] --plan PLAN.json [--plan ...]
-#       [--runs 5] [--dump] [--profile] [--physics]
+#       [--runs 5] [--dump] [--profile]
 # Output: <out>/<variant>/<plan>_runN.json, a dump per plan when --dump, and
 # <out>/summary.csv / summary.json. Nothing here writes to the source tree.
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -86,7 +86,6 @@ def main():
     parser.add_argument("--dump", action="store_true")
     parser.add_argument("--profile", action="store_true")
     parser.add_argument("--timeout", type=int, default=1800)
-    parser.add_argument("--physics", action="store_true", help="import stand-ins with rigid bodies")
     # Incremental scenario: every run first restores ORIGINAL over the plan's benchcopy_
     # PMM, then bench_sync.py swaps EDITED in after the cold sync and syncs again.
     parser.add_argument("--edit", help="edited PMM")
@@ -120,7 +119,7 @@ def main():
             order = variants if run % 4 in (0, 3) else list(reversed(variants))
             for variant in order:
                 base = os.path.join(args.out, variant["name"], "%s_run%d" % (tag, run + 1))
-                extra = ["--nochange", str(args.nochange), "--force", str(args.force)] + edit_args(plan) + (["--physics"] if args.physics else [])
+                extra = ["--nochange", str(args.nochange), "--force", str(args.force)] + edit_args(plan)
                 code, elapsed = run_one(args.blender, variant["env"], plan, base + ".json", base + ".log", extra, args.timeout)
                 row = {"variant": variant["name"], "plan": tag, "run": run + 1, "exit": code, "process_s": elapsed}
                 if code == 0 and os.path.exists(base + ".json"):
@@ -130,7 +129,7 @@ def main():
         for variant in variants:
             base = os.path.join(args.out, variant["name"], tag)
             if args.dump:
-                extra = ["--nochange", "1", "--force", "1", "--dump", base + "_dump.npz"] + edit_args(plan) + (["--physics"] if args.physics else [])
+                extra = ["--nochange", "1", "--force", "1", "--dump", base + "_dump.npz"] + edit_args(plan)
                 code, _ = run_one(args.blender, variant["env"], plan, base + "_dumprun.json", base + "_dumprun.log", extra, args.timeout)
                 print("%s %s dump exit=%s" % (variant["name"], tag, code), flush=True)
             if args.profile:

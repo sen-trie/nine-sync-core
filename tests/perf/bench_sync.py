@@ -16,7 +16,6 @@ import numpy as np
 # animation (and evaluated bone matrices of outside-parent armatures) for compare_output.py.
 #   blender --background --factory-startup --python tests/perf/bench_sync.py -- PLAN OUT
 #       [--nochange N] [--force N] [--dump FILE.npz] [--profile FILE.txt] [--edit EDITED.pmm]
-#       [--physics]
 # Wall-clock timers are the measurement; --profile is diagnostic only.
 ARGS = sys.argv[sys.argv.index("--") + 1 :]
 PLAN = json.load(open(ARGS[0], encoding="utf-8"))
@@ -34,8 +33,6 @@ FORCE = option("--force", 3, int)
 DUMP = option("--dump")
 PROFILE = option("--profile")
 EDIT = option("--edit")
-# Imports the stand-ins with their rigid bodies and joints, as a user's scene would have.
-PHYSICS = "--physics" in ARGS
 
 
 def cache_stats(package):
@@ -343,7 +340,7 @@ def main():
             missing.append(slot)
             continue
         before = set(bpy.data.objects)
-        types = {"MESH", "ARMATURE", "MORPHS"} | ({"PHYSICS"} if PHYSICS else set())
+        types = {"MESH", "ARMATURE", "MORPHS"}
         bpy.ops.mmd_tools.import_model(filepath=path, scale=0.08, types=types)
         made = [o for o in set(bpy.data.objects) - before if o.mmd_type == "ROOT"]
         if made:

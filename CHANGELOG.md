@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.10.0
+
+- With **Use SDEF** enabled, One-Click Setup applies the model’s skinning settings.
+- Improved Rigify remapping for split spines, eye roll, and keyed IK/FK switches.
+- Added wrist IK baking for compatible ArmIKPlus rigs. Improved the optional leg IK bake for deep knee bends and separate foot and toe switches.
+- Added read-only sync for MMDX12 Studio (`.mmdxproj`), nanoem (`.nmm`, `.nma`), and MikuMikuStudio PMM `0002` and `0003` files with recognized footers.
+
 ## 0.9.3
 
 - Fixed bones staying in the rest pose on models whose PMX repeats bone names (such as rigs built with NEO).

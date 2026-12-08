@@ -1,4 +1,4 @@
-ADDON_VERSION = (0, 9, 3)
+ADDON_VERSION = (0, 10, 0)
 
 bl_info = {
     "name": "NineSync: PMM Bridge",
@@ -24,6 +24,7 @@ from . import hooks
 from .common.constants import MIN_BLENDER, NINESYNC_NAME
 from .common.logger import log, setup_logging
 from .i18n import translations
+from .project_readers import clear_pmm_cache
 from .sync.analysis import clear_analysis
 from .sync.engine import abandon_sync
 from .sync.frames import clear_internal_frames
@@ -72,6 +73,7 @@ def ninesync_load_handler(*_args):
     republish_shared()
     abandon_sync()
     clear_analysis()
+    clear_pmm_cache()
     clear_solve_cache()
     try:
         if settings_outdated(bpy.context.scene):
@@ -180,6 +182,7 @@ def unregister():
         return
     abandon_sync()
     clear_analysis()
+    clear_pmm_cache()
     clear_solve_cache()
     clear_internal_frames()
     teardown()
