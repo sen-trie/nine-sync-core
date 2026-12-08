@@ -1,19 +1,26 @@
 import hashlib
 import math
+from bisect import bisect_left
+from time import perf_counter
 from typing import NamedTuple
 
 import bpy
 import numpy as np
+from mathutils import Quaternion
 
-from ..common.animation import iter_fcurves, remove_action
-from ..common.constants import ACTION_PREFIX, CLIP_TRACK_NAME
+from ..common.animation import iter_fcurves, remove_action, restore_points, snapshot_outside
+from ..common.constants import ACTION_PREFIX, CLIP_TRACK_NAME, FRAME_EPSILON
 from ..common.logger import log
 from ..common.scene_utils import find_armature
-from ..common.rigify_map import BIND_PROPERTY, CONTROLS, LIMB_OWNERS, MMD_IK_TARGETS, RIGIFY_FORMAT
+from ..common.timing import PROFILE_DETAIL, accumulate, count, detail_phase
+from ..common.rigify_map import (
+    BIND_PROPERTY, CONTROLS, EYE_TARGETS, LIMB_OWNERS, MMD_IK_TARGETS, RIGIFY_FORMAT, SPLIT_SPINE_TWEAK,
+)
 from ..pmm import bone_track_moves
 from .motion import vmd_bone_name
 from .clips import owned_clip, place_clip
-from .frames import internal_frames
+from .frames import internal_frames, restore_scene_frame
+from .rigging.rigify_switches import limb_switches
 
 TORSO_MMD_NAME = "上半身"
 
@@ -66,13 +73,20 @@ def remap_on(row):
 # What a Rigify target adds to a motion part's hash, so a new table, an edited mapping or
 # turning the remap off re-runs it. None for any other rig, which keeps its old hash. No
 # side effects: the plan calls it.
-def rigify_signature(armature, row):
+def rigify_signature(armature, row, solved_legs=False):
     if not is_rigify_armature(armature):
         return None
     if row is not None and not remap_on(row):
         return ("rigify", "off")
     edits = tuple(sorted((s.bone, s.control) for s in row.rigify_slots if s.control != s.base)) if row is not None else ()
-    return ("rigify", RIGIFY_FORMAT, edits)
+    pairs = [(r.control, r.bone) for r in resolved_rows(armature, row) if r.control and r.bone]
+    aims = eye_targets(armature, pairs)
+    rolls = eye_roll_targets(armature, pairs, aims)
+    animation = limb_switches(armature, getattr(row, "rigify_clip", None), sample_times=False, solved_legs=solved_legs)
+    signature = ("rigify", RIGIFY_FORMAT, edits, eye_target_signature(aims), tuple(rolls.items()), animation.signature)
+    if animation.steps:
+        signature += ("bounded_switch_cuts",)
+    return signature
 
 
 # Limb group -> "IK" or "FK" as the rig's switch is set; groups without a switch (torso,
@@ -122,6 +136,56 @@ class RemapRow(NamedTuple):
     custom: bool
 
 
+def eye_tracker(rig, control, source):
+    tracker_name, fk_name = EYE_TARGETS[control]
+    tracker = rig.pose.bones.get(tracker_name)
+    if tracker is None or source is None or source.parent is None:
+        return None
+    if not any(c.type == "COPY_ROTATION" and c.target == rig and c.subtarget == tracker_name
+               for c in source.constraints):
+        return None
+    if any(c.type == "COPY_ROTATION" and c.target == rig and c.subtarget == fk_name
+           for c in tracker.constraints):
+        return None
+    if any(c.type == "DAMPED_TRACK" and c.target == rig and c.subtarget == control and c.track_axis == "TRACK_Y"
+           and not c.mute for c in tracker.constraints):
+        return tracker
+    return None
+
+
+def eye_targets(rig, pairs):
+    aims = {}
+    for name, mmd_name in pairs:
+        if name not in EYE_TARGETS:
+            continue
+        source = rig.pose.bones.get(mmd_name)
+        tracker = eye_tracker(rig, name, source)
+        control = rig.data.bones.get(name)
+        if tracker is not None and control is not None:
+            pivot = tracker.bone.head_local.copy()
+            aims[name] = (source.parent.name, pivot, control.head_local - pivot)
+    return aims
+
+
+def eye_target_signature(aims):
+    return tuple((name, parent, tuple(pivot), tuple(direction))
+                 for name, (parent, pivot, direction) in sorted(aims.items()))
+
+
+def eye_roll_targets(rig, pairs, aims):
+    sources = dict(pairs)
+    rolls = {}
+    for name in aims:
+        tracker_name, _fk = EYE_TARGETS[name]
+        tracker = rig.pose.bones[tracker_name]
+        if tracker_name in sources:
+            continue
+        active = [c for c in tracker.constraints if not c.mute]
+        if len(active) == 1 and active[0].type == "DAMPED_TRACK" and active[0].influence == 1.0:
+            rolls[tracker_name] = sources[name]
+    return rolls
+
+
 # The mapping as it applies: the table, each row's control replaced by the user's choice
 # for that MMD bone, then the mappings the user added for bones the table lacks. The MMD
 # bone is fixed; the control is what is chosen. An MMD bone may have several controls.
@@ -130,10 +194,18 @@ def resolved_rows(rig, item):
     by_j = mmd_bones_by_name(rig)
     slots = list(item.rigify_slots) if item is not None else []
     chosen = {s.base: s.control for s in slots if s.base}
+    custom_controls = {s.control for s in slots if s.base != s.control}
     rows = []
     for name_j, control, group, kind in CONTROLS:
         use = chosen.get(control, control)
         if use == control:
+            if control == SPLIT_SPINE_TWEAK and control in custom_controls:
+                continue
+            if control in EYE_TARGETS:
+                _tracker, fk = EYE_TARGETS[control]
+                if (control in custom_controls or chosen.get(fk, fk) != fk
+                        or eye_tracker(rig, control, rig.pose.bones.get(by_j.get(name_j, ""))) is None):
+                    continue
             rows.append(RemapRow(control, by_j.get(name_j), group, kind, name_j, False))
         else:
             rows.append(RemapRow(use, by_j.get(name_j), infer_group(use), infer_kind(use), name_j, True))
@@ -162,8 +234,10 @@ def row_status(rig, modes, row):
 
 # (control, MMD bone) pairs to carry, parents first, for the limbs as they are switched.
 # A control follows one MMD bone: when two are given the same control, the first keeps it.
-def transfer_pairs(rig, item=None, fk_groups=()):
+def transfer_pairs(rig, item=None, fk_groups=(), animated_groups=()):
     modes = limb_modes(rig)
+    for group in animated_groups:
+        modes.pop(group, None)
     for group in fk_groups:
         if group in modes:
             modes[group] = "FK"
@@ -255,7 +329,13 @@ def candidate_controls(rig):
 # the user added for other bones (base empty) are kept.
 def sync_slots(item, rig):
     by_j = mmd_bones_by_name(rig)
-    wanted = {control: by_j[name_j] for name_j, control, _g, _k in CONTROLS if name_j in by_j}
+    wanted = {
+        control: by_j[name_j]
+        for name_j, control, _g, _k in CONTROLS
+        if name_j in by_j and (
+            control not in EYE_TARGETS or eye_tracker(rig, control, rig.pose.bones[by_j[name_j]]) is not None
+        )
+    }
     slots = {s.base: s for s in item.rigify_slots if s.base}
     for control, bone in wanted.items():
         slot = slots.get(control)
@@ -367,6 +447,10 @@ def clear_remap(rig, label):
 # every few.
 BAKE_DENSE_GAP = 6
 BAKE_SPARSE_STEP = 2
+# Keep the two poses at a hard cut far enough apart for Blender's F-curve key update.
+SWITCH_HOLD_FRAMES = 0.02
+REVERSE_SWITCH_DELAY = 0.002
+BAKED_KEY_CLEARANCE = 0.011
 
 
 def bake_frames(model):
@@ -374,8 +458,77 @@ def bake_frames(model):
     frames = set(keyed)
     for a, b in zip(keyed, keyed[1:]):
         step = 1 if b - a <= BAKE_DENSE_GAP else BAKE_SPARSE_STEP
-        frames.update(range(a + step, b, step))
+        frames.update(a + offset for offset in range(step, math.ceil(b - a), step))
     return sorted(frames)
+
+
+def add_switch_samples(frames, animation):
+    start, end = frames[0], frames[-1]
+    holds = set()
+    samples = set(frames) | set(animation.keys)
+    after = []
+    flanks = set()
+    for index, (cut, reverse) in enumerate(animation.steps):
+        if not start <= cut <= end or cut == (end if reverse else start) or start == end:
+            continue
+        # Reverse playback still evaluates the earlier pose at the cut.
+        # At either edge, use the endpoint itself if a separate key would merge.
+        changed = max(cut + (REVERSE_SWITCH_DELAY if reverse else 0), start + BAKED_KEY_CLEARANCE)
+        changed = changed if changed <= end - BAKED_KEY_CLEARANCE else end
+        before = cut - SWITCH_HOLD_FRAMES
+        if after and changed - after[-1] < BAKED_KEY_CLEARANCE:
+            # A strip-time turnaround can just touch a stepped limb switch.
+            # Preserve the pose at the turning key even when the two
+            # crossings are too close for FCurve.update().
+            previous_cut, previous_reverse = animation.steps[index - 1]
+            pivot_index = bisect_left(animation.keys, cut) - 1
+            pivot = animation.keys[pivot_index] if pivot_index >= 0 else None
+            if (reverse and not previous_reverse and pivot is not None
+                    and previous_cut < pivot < cut
+                    and cut - previous_cut <= 0.0003 and after[-1] == previous_cut):
+                # Blender's F-curve evaluator matches a key up to 0.0001
+                # frame early. The inverse strip-time search is accurate to
+                # 0.00001 frame. Put the outgoing key beyond both tolerances.
+                outgoing = cut + 0.00011
+                if outgoing < end and np.float32(outgoing) > np.float32(pivot):
+                    after[-1] = pivot
+                    holds.add(pivot)
+                    after.append(outgoing)
+                    continue
+            # The intermediate pose has no room for a separate F-curve key.
+            # Keep the final pose and the hold leading into the combined cut.
+            previous = after.pop()
+            holds.discard(previous)
+            after.append(max(previous, changed))
+        else:
+            if after and before - after[-1] < BAKED_KEY_CLEARANCE:
+                # The preceding cut's new pose is already in this interval.
+                # Hold it through the next cut without inserting a colliding key.
+                before = after[-1]
+            holds.add(before if before >= start + BAKED_KEY_CLEARANCE else start)
+            after.append(changed)
+        # A limb can move quickly on either side of a switch, even when a
+        # trimmed strip places the cut exactly on a whole scene frame.
+        flanks.update(cut + quarter / 4 for quarter in (-4, -3, -2, -1, 1, 2, 3, 4))
+    if after:
+        anchors = sorted(set(after) | holds)
+        # FCurve.update merges close keys. Reserve room for the cut pair even
+        # when a source or ordinary bake sample falls on the switch time.
+        def clear_of(frame, keys, held=()):
+            i = bisect_left(keys, frame)
+            return (not (i and keys[i - 1] in held)
+                    and all(abs(frame - key) >= BAKED_KEY_CLEARANCE
+                            for key in keys[max(0, i - 1):i + 1]))
+
+        ordinary = sorted(samples)
+        previous = -math.inf
+        for frame in sorted(flanks):
+            if frame - previous >= BAKED_KEY_CLEARANCE and clear_of(frame, ordinary):
+                samples.add(frame)
+                previous = frame
+        samples = {frame for frame in samples if clear_of(frame, anchors, holds)}
+        samples.update(after)
+    return sorted({start, end} | {frame for frame in samples | holds if start < frame < end}), holds
 
 
 def control_paths(pose_bone):
@@ -395,19 +548,25 @@ def control_paths(pose_bone):
 BAKE_VERSION = 1
 BAKE_SIGNATURE_KEY = "ninesync_bake_sig"
 BAKE_HASHES_KEY = "ninesync_bake_hashes"
+BAKE_SPAN_KEY = "ninesync_bake_span"
 # Past this share of changed frames a full bake is as cheap as patching.
 BAKE_PATCH_LIMIT = 0.7
 
 LINEAR = bpy.types.Keyframe.bl_rna.properties["interpolation"].enum_items["LINEAR"].value
+CONSTANT = bpy.types.Keyframe.bl_rna.properties["interpolation"].enum_items["CONSTANT"].value
 
 
 # What the baked keys depend on besides the per-frame motion: the controls and their
 # sources, the limb modes, the frame list and every rest pose involved.
-def bake_signature(rig, pairs, fk_groups, solved, frames, rest):
+def bake_signature(rig, pairs, fk_groups, solved, frames, rest, eye_aims, eye_rolls, eye_rest, switch_signature):
     digest = hashlib.blake2b(digest_size=10)
     digest.update(repr((BAKE_VERSION, RIGIFY_FORMAT, pairs, fk_groups, solved, frames)).encode())
     digest.update(repr([rig.pose.bones[n].rotation_mode for n, _m in pairs]).encode())
     digest.update(np.round(np.array([rest[n] for n, _m in pairs], dtype=np.float64), 5).tobytes())
+    digest.update(repr((eye_target_signature(eye_aims), tuple(eye_rolls.items()))).encode())
+    for name, matrix in eye_rest.items():
+        digest.update(repr((rig.pose.bones[name].rotation_mode, tuple(map(tuple, matrix)))).encode())
+    digest.update(repr(switch_signature).encode())
     return digest.hexdigest()
 
 
@@ -419,26 +578,29 @@ def moves_hash(moves, sources):
 
 # The values of an earlier bake, {(bone, path, index): array}, or None when it cannot be
 # reused: no stored fingerprint, a different signature or a curve that does not line up.
-def earlier_bake(clip, signature, frames, pairs, rig):
+def earlier_bake(clip, signature, frames, paths, rig):
     if clip is None or clip.get(BAKE_SIGNATURE_KEY) != signature or not clip.slots:
         return None, None
     hashes = str(clip.get(BAKE_HASHES_KEY, "")).split(",")
     if len(hashes) != len(frames):
         return None, None
     curves = {(fc.data_path, fc.array_index): fc for fc in iter_fcurves(clip, clip.slots[0])}
+    key_times = np.asarray(frames, dtype=np.float32)
     values = {}
-    for name, _m in pairs:
-        for path in control_paths(rig.pose.bones[name]):
+    for name, channels in paths.items():
+        for path in channels:
             size = len(getattr(rig.pose.bones[name], path))
             for index in range(size):
                 fc = curves.get((f'pose.bones["{name}"].{path}', index))
-                if fc is None or len(fc.keyframe_points) != len(frames):
+                if fc is None or len(fc.keyframe_points) < len(frames):
                     return None, None
-                co = np.empty(2 * len(frames))
+                co = np.empty(2 * len(fc.keyframe_points))
                 fc.keyframe_points.foreach_get("co", co)
-                if not np.array_equal(co[0::2], frames):
+                start = np.searchsorted(co[0::2], key_times[0]) if len(co) > 2 * len(frames) else 0
+                inside = co[2 * start::2][:len(frames)]
+                if not np.array_equal(inside, key_times):
                     return None, None
-                values[(name, path, index)] = co[1::2].copy()
+                values[(name, path, index)] = co[2 * start + 1::2][:len(frames)].copy()
     return values, hashes
 
 
@@ -484,9 +646,7 @@ def ik_chain_bones(rig):
 
 # A control's local transform as the constraint left it, in its own rotation mode and
 # turned toward its previous value so a straight line between keys does not spin.
-def constrained_values(rig, pose_bone, previous):
-    basis = rig.convert_space(pose_bone=pose_bone, matrix=pose_bone.matrix, from_space="POSE", to_space="LOCAL")
-    location, quaternion, scale = basis.decompose()
+def rotation_values(pose_bone, quaternion, previous):
     mode = pose_bone.rotation_mode
     before = previous.get(pose_bone.name)
     if mode in ("QUATERNION", "AXIS_ANGLE"):
@@ -502,15 +662,27 @@ def constrained_values(rig, pose_bone, previous):
         euler = quaternion.to_euler(mode) if before is None else quaternion.to_euler(mode, before)
         previous[pose_bone.name] = euler
         rotation = tuple(euler)
-    return {"location": tuple(location), control_paths(pose_bone)[1]: rotation, "scale": tuple(scale)}
+    return rotation
+
+
+def constrained_values(rig, pose_bone, previous):
+    basis = rig.convert_space(pose_bone=pose_bone, matrix=pose_bone.matrix, from_space="POSE", to_space="LOCAL")
+    location, quaternion, scale = basis.decompose()
+    return {
+        "location": tuple(location),
+        control_paths(pose_bone)[1]: rotation_values(pose_bone, quaternion, previous),
+        "scale": tuple(scale),
+    }
 
 
 # Writes the baked values straight into a new action: one slot, one layer, a curve per
 # channel, all points set in one call, far cheaper than a keyframe_insert per channel.
-def write_bake(rig, action, values, frames, switches):
+def write_bake(rig, action, values, frames, switches, holds):
     slot = action.slots.new(id_type="OBJECT", name=rig.name)
     bag = action.layers.new("Retargeted").strips.new(type="KEYFRAME").channelbag(slot, ensure=True)
     count = len(frames)
+    interpolation = [CONSTANT if frame in holds else LINEAR for frame in frames]
+    close_keys = any(b - a < BAKED_KEY_CLEARANCE for a, b in zip(frames, frames[1:]))
 
     def curve(path, index, group, column):
         fc = bag.fcurves.new(data_path=path, index=index, group_name=group)
@@ -519,13 +691,18 @@ def write_bake(rig, action, values, frames, switches):
         co[0::2] = frames if len(column) == count else (frames[0], frames[-1])
         co[1::2] = column
         fc.keyframe_points.foreach_set("co", co)
-        fc.keyframe_points.foreach_set("interpolation", [LINEAR] * len(column))
-        fc.update()
+        fc.keyframe_points.foreach_set("interpolation", interpolation if len(column) == count
+                                       else [LINEAR] * len(column))
+        if close_keys:
+            # Already sorted. Updating would deduplicate a brief switch pose.
+            fc.keyframe_points.handles_recalc()
+        else:
+            fc.update()
 
     for (name, path, index), column in values.items():
         curve(f'pose.bones["{name}"].{path}', index, name, column)
     for bone in switches:
-        curve(f'pose.bones["{bone.name}"]["IK_FK"]', 0, bone.name, (1.0, 1.0))
+        curve(f'pose.bones["{bone.name}"]["IK_FK"]', 0, bone.name, (1.0,) * min(count, 2))
     return slot
 
 
@@ -625,12 +802,14 @@ def retarget(rig, model, label, item=None):
     # solved MMD legs the legs run in FK for the baked frames: the switch is keyed to FK and
     # the FK controls follow the MMD bones, which already carry MMD's solved pose.
     solved = bool(getattr(item, "solve_leg_ik", False)) and bool(model.constraints)
+    switch_animation = limb_switches(rig, getattr(item, "rigify_clip", None), solved_legs=solved)
     fk_groups = tuple(g for g in ("LEG_L", "LEG_R") if g in limb_modes(rig)) if solved else ()
-    pairs = transfer_pairs(rig, item, fk_groups)
+    pairs = transfer_pairs(rig, item, fk_groups, switch_animation.groups.difference(fk_groups))
     frames = bake_frames(model)
     if not pairs or not frames:
         log.warning("Rigify remap for '%s': nothing to carry over", label)
         return 0
+    frames, holds = add_switch_samples(frames, switch_animation)
     log.info(
         "Rigify remap '%s': %d control(s), %d frame(s), limbs %s",
         label,
@@ -642,11 +821,18 @@ def retarget(rig, model, label, item=None):
     track_name = CLIP_TRACK_NAME + "_" + label + "_rigify"
     anim = rig.animation_data or rig.animation_data_create()
     clip = owned_clip(rig, getattr(item, "rigify_clip", None), (track_name,))
+    kept = []
     if clip is None:
         clear_remap(rig, label)
+    else:
+        previous_start, previous_end = clip.get(BAKE_SPAN_KEY, (frames[0], frames[-1]))
+        start, end = min(frames[0], previous_start), max(frames[-1], previous_end)
+        low, high = clip.curve_frame_range
+        if low < start - FRAME_EPSILON or high > end + FRAME_EPSILON:
+            kept = snapshot_outside([rig], start, end, {rig.as_pointer(): clip})
     before = anim.action
     saved = append_properties(rig)
-    original_frame = scene.frame_current
+    original_frame = (scene.frame_current, scene.frame_subframe)
     action = bpy.data.actions.new(ACTION_PREFIX + label + "_rigify")
     slot = None
     switched = {}
@@ -672,11 +858,17 @@ def retarget(rig, model, label, item=None):
                 physics.enabled = False
         work = stage[1] if stage is not None else scene
         rest = {n: rig.data.bones[n].matrix_local.copy() for n, _m in pairs}
-        mmd_rest_inverse = {m: rig.data.bones[m].matrix_local.inverted() for _n, m in pairs}
-        sources = sorted({m for _n, m in pairs})
-        signature = bake_signature(rig, pairs, fk_groups, solved, frames, rest)
-        earlier, earlier_hashes = earlier_bake(clip, signature, frames, pairs, rig)
-        layers = bake_levels(rig, pairs)
+        eye_aims = eye_targets(rig, pairs)
+        eye_rolls = eye_roll_targets(rig, pairs, eye_aims)
+        paths = {name: ("location",) if name in eye_aims else control_paths(rig.pose.bones[name])
+                 for name, _m in pairs}
+        paths.update({name: (control_paths(rig.pose.bones[name])[1],) for name in eye_rolls})
+        eye_rest = {name: rig.data.bones[name].matrix_local.copy() for name in eye_rolls}
+        sources = sorted({m for _n, m in pairs} | {parent for parent, _p, _v in eye_aims.values()})
+        mmd_rest_inverse = {m: rig.data.bones[m].matrix_local.inverted() for m in sources}
+        signature = bake_signature(rig, pairs, fk_groups, solved, frames, rest, eye_aims, eye_rolls, eye_rest,
+                                   switch_animation.signature)
+        earlier, earlier_hashes = earlier_bake(clip, signature, frames, paths, rig)
         layer = bpy.context.view_layer
         # Makes the depsgraph the active one, so evaluated poses reach the objects headless.
         bpy.context.evaluated_depsgraph_get()
@@ -692,9 +884,33 @@ def retarget(rig, model, label, item=None):
             switched[bone.name] = bone["IK_FK"]
             bone["IK_FK"] = 1.0
         def moves_at(frame):
+            start = perf_counter() if PROFILE_DETAIL else 0
+            whole_frame = math.floor(frame)
             with internal_frames():
-                work.frame_set(frame)
-            return {m: rig.pose.bones[m].matrix @ mmd_rest_inverse[m] for m in sources}
+                work.frame_set(whole_frame, subframe=frame - whole_frame)
+            sampled = perf_counter() if PROFILE_DETAIL else 0
+            moves = {m: rig.pose.bones[m].matrix @ mmd_rest_inverse[m] for m in sources}
+            if PROFILE_DETAIL:
+                count("remap_frame_evaluations")
+                accumulate("remap_frame_evaluate", sampled - start)
+                accumulate("remap_source_sample", perf_counter() - sampled)
+            return moves
+
+        def evaluate():
+            start = perf_counter() if PROFILE_DETAIL else 0
+            layer.update()
+            if PROFILE_DETAIL:
+                count("remap_solve_evaluations")
+                accumulate("remap_solve_evaluate", perf_counter() - start)
+
+        def control_matrix(name, mmd_name, moves):
+            move = moves[mmd_name]
+            matrix = move @ rest[name]
+            if name in eye_aims:
+                # Track from the Rigify eye pivot in the source head pose, along the source gaze.
+                parent, pivot, direction = eye_aims[name]
+                matrix.translation = moves[parent] @ pivot + move.to_3x3() @ direction
+            return matrix
 
         # With an earlier bake of the same shape, only frames whose source motion changed
         # are baked again and spliced in; the rest of its keys are carried over.
@@ -711,17 +927,20 @@ def retarget(rig, model, label, item=None):
         if values is None:
             values = {
                 (name, path, index): np.zeros(len(frames))
-                for name, _m in pairs
-                for path in control_paths(rig.pose.bones[name])
+                for name, channels in paths.items()
+                for path in channels
                 for index in range(len(getattr(rig.pose.bones[name], path)))
             }
         # In a scene of its own most controls follow an empty through a Copy Transforms
         # constraint, solved in one update; the roots of Rigify's own IK chains are set by
         # matrix in levels instead, as a constraint does not reproduce their pose.
-        roots = ik_chain_bones(rig) & {n for n, _m in pairs} if stage is not None else set()
-        followers = [(n, m) for n, m in pairs if n not in roots] if stage is not None else []
-        root_layers = bake_levels(rig, [(n, m) for n, m in pairs if n in roots]) if roots else []
-        if stage is not None:
+        followers = []
+        root_layers = []
+        layers = []
+        if todo and stage is not None:
+            roots = ik_chain_bones(rig) & {n for n, _m in pairs}
+            followers = [(n, m) for n, m in pairs if n not in roots]
+            root_layers = bake_levels(rig, [(n, m) for n, m in pairs if n in roots])
             for name, _m in followers:
                 empty = bpy.data.objects.new("NineSync_bake_" + name, None)
                 work.collection.objects.link(empty)
@@ -730,7 +949,9 @@ def retarget(rig, model, label, item=None):
                 constraint.target = empty
                 follow[name] = (empty, constraint)
             rig.update_tag()
-            layer.update()
+            evaluate()
+        elif todo:
+            layers = bake_levels(rig, pairs)
         previous = {}
         world = rig.matrix_world
         for i in todo:
@@ -738,31 +959,52 @@ def retarget(rig, model, label, item=None):
             hashes[i] = moves_hash(moves, sources)
             if stage is not None:
                 for name, mmd_name in followers:
-                    follow[name][0].matrix_world = world @ (moves[mmd_name] @ rest[name])
-                layer.update()
+                    follow[name][0].matrix_world = world @ control_matrix(name, mmd_name, moves)
+                evaluate()
                 for layer_pairs in root_layers:
                     for name, mmd_name in layer_pairs:
-                        rig.pose.bones[name].matrix = moves[mmd_name] @ rest[name]
-                    layer.update()
+                        rig.pose.bones[name].matrix = control_matrix(name, mmd_name, moves)
+                    evaluate()
             else:
                 for layer_pairs in layers:
                     for name, mmd_name in layer_pairs:
-                        rig.pose.bones[name].matrix = moves[mmd_name] @ rest[name]
-                    layer.update()
+                        rig.pose.bones[name].matrix = control_matrix(name, mmd_name, moves)
+                    evaluate()
             for name, _m in pairs:
                 bone = rig.pose.bones[name]
                 if name in follow:
                     read = constrained_values(rig, bone, previous)
                 else:
-                    read = {path: getattr(bone, path) for path in control_paths(bone)}
-                for path, sequence in read.items():
-                    for index, value in enumerate(sequence):
+                    read = {path: getattr(bone, path) for path in paths[name]}
+                for path in paths[name]:
+                    for index, value in enumerate(read[path]):
                         values[(name, path, index)][i] = value
+            for name, mmd_name in eye_rolls.items():
+                tracker = rig.pose.bones[name]
+                expected = (moves[mmd_name] @ eye_rest[name]).to_quaternion()
+                relative = tracker.matrix.to_quaternion().rotation_difference(expected)
+                _swing, roll = relative.to_swing_twist("Y")
+                # Damped Track preserves roll about its tracking axis. Include any roll
+                # already evaluated from the earlier clip before applying the difference.
+                rotation = tracker.matrix_basis.to_quaternion() @ Quaternion((0, 1, 0), roll)
+                path, = paths[name]
+                for index, value in enumerate(rotation_values(tracker, rotation, previous)):
+                    values[(name, path, index)][i] = value
         if earlier is not None and todo:
             keep_continuous(values)
-        slot = write_bake(rig, action, values, frames, switches)
+        with detail_phase("remap_curve_write", label):
+            slot = write_bake(rig, action, values, frames, switches, holds)
+            if kept:
+                anim.action = action
+                anim.action_slot = slot
+                restore_points(kept, preserve_close_keys=any(
+                    b - a < BAKED_KEY_CLEARANCE for a, b in zip(frames, frames[1:])))
+        if PROFILE_DETAIL:
+            count("remap_controls", len(pairs))
+            count("remap_frames_baked", len(todo))
         action[BAKE_SIGNATURE_KEY] = signature
         action[BAKE_HASHES_KEY] = ",".join(hashes)
+        action[BAKE_SPAN_KEY] = (frames[0], frames[-1])
         log.info("Rigify remap '%s': %d of %d frame(s) baked", label, len(todo), len(frames))
     finally:
         for name, (empty, constraint) in follow.items():
@@ -781,13 +1023,18 @@ def retarget(rig, model, label, item=None):
         if stage is not None:
             leave_bake_scene(stage)
         with internal_frames():
-            scene.frame_set(original_frame)
+            restore_scene_frame(scene, *original_frame)
     # Same placement as the motion clip: a chosen clip gets the new keys swapped in, so its
     # strips and references survive; otherwise the keys become a clip on their own track.
     anim.action = action
     if slot is not None:
         anim.action_slot = slot
-    placed = place_clip(rig, clip, track_name, ACTION_PREFIX + label + "_rigify", before)
+    legacy_start = None
+    if clip is not None and BAKE_SPAN_KEY in clip and "ninesync_remap_time_aligned" not in clip:
+        legacy_start = clip[BAKE_SPAN_KEY][0]
+    action["ninesync_remap_time_aligned"] = True
+    placed = place_clip(rig, clip, track_name, ACTION_PREFIX + label + "_rigify", before,
+                        legacy_bake_start=legacy_start)
     if item is not None:
         item.rigify_clip = placed
     return len(frames)

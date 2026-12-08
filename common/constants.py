@@ -20,6 +20,12 @@ ACTION_PREFIX = "MMDBridge_"
 
 
 CAMERA_COLLECTION = "MMD_Camera"
+CAMERA_FOCUS_TRACK = "MMDBridge_Camera_Focus"
+CAMERA_APERTURE_TRACK = "MMDBridge_Camera_Aperture"
+TWIST_AIM = "NineSync Twist Aim"
+STUDIO_CAMERA_COLLECTION = "MMDX12 Cameras"
+STUDIO_CAMERA_PART = "studio_camera"
+STUDIO_CAMERA_UID = "ninesync_studio_camera_uid"
 
 
 LIGHT_COLLECTION = "MMD_Sun"

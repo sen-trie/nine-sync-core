@@ -1,5 +1,6 @@
+import os
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 
 from .logger import log
 
@@ -16,6 +17,7 @@ class SyncTimings:
 
 
 _active = {"run": None}
+PROFILE_DETAIL = os.environ.get("NINESYNC_PROFILE_SYNC") == "1"
 
 
 def begin_timings():
@@ -64,6 +66,10 @@ def phase(name, model=""):
             elapsed * 1000.0,
             status,
         )
+
+
+def detail_phase(name, model=""):
+    return phase(name, model) if PROFILE_DETAIL else nullcontext()
 
 
 # Writes the one-line summary and ends the run. Failed and cancelled syncs reach this too.

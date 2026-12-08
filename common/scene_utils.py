@@ -1,3 +1,5 @@
+from contextlib import contextmanager
+
 import bpy
 
 from .constants import PMM_FPS
@@ -5,7 +7,7 @@ from .logger import log
 
 
 def model_key(model):
-    return "%d:%s" % (model.index, model.name)
+    return getattr(model, "source_id", "") or "%d:%s" % (model.index, model.name)
 
 
 def redraw_all():
@@ -22,6 +24,35 @@ def find_armature(root):
         if child.type == "ARMATURE":
             return child
     return None
+
+
+def can_edit_armature(armature):
+    view = bpy.context.view_layer
+    return (bpy.context.mode == "OBJECT" and view.objects.get(armature.name) == armature
+            and armature.visible_get() and not armature.library
+            and not armature.override_library and not armature.data.library and armature.data.users == 1)
+
+
+@contextmanager
+def edit_armature_bones(armature):
+    view = bpy.context.view_layer
+    active = view.objects.active
+    selected = list(bpy.context.selected_objects)
+    try:
+        for obj in selected:
+            obj.select_set(False)
+        armature.select_set(True)
+        view.objects.active = armature
+        if bpy.ops.object.mode_set(mode="EDIT") != {"FINISHED"}:
+            raise RuntimeError("Could not edit the armature")
+        yield armature.data.edit_bones
+    finally:
+        if armature.mode == "EDIT":
+            bpy.ops.object.mode_set(mode="OBJECT")
+        armature.select_set(False)
+        for obj in selected:
+            obj.select_set(True)
+        view.objects.active = active
 
 
 # Marks a collection the bridge made, so it is still found once Blender has renamed it

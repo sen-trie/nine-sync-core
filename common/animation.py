@@ -3,7 +3,7 @@ import math
 
 import numpy as np
 
-from .constants import ACTION_PREFIX, FRAME_EPSILON
+from .constants import ACTION_PREFIX, FRAME_EPSILON, TWIST_AIM
 from .logger import log
 
 
@@ -131,6 +131,39 @@ def merge_linear_keys(fcurve, frames, values, span=None, hold=()):
 LINEAR_INTERPOLATION = bpy.types.Keyframe.bl_rna.properties["interpolation"].enum_items["LINEAR"].value
 CONSTANT_INTERPOLATION = bpy.types.Keyframe.bl_rna.properties["interpolation"].enum_items["CONSTANT"].value
 AUTO_CLAMPED_HANDLE = bpy.types.Keyframe.bl_rna.properties["handle_left_type"].enum_items["AUTO_CLAMPED"].value
+BREAKDOWN_KEY = bpy.types.Keyframe.bl_rna.properties["type"].enum_items["BREAKDOWN"].value
+
+
+def replace_baked_keys(fcurve, frames, values, holds, *, preserve_insert_defaults=False):
+    """Replace a curve with sorted, unique bake samples and constant segments at holds."""
+    points = fcurve.keyframe_points
+    points.clear()
+    count = len(frames)
+    defaults = ()
+    if preserve_insert_defaults and count:
+        # Inserting a key initializes easing parameters that RNA's bulk add
+        # leaves at zero. Keep those values when migrating an insert-based bake.
+        seed = points.insert(frames[0], values[0], options={"FAST"})
+        if count == 1:
+            seed.interpolation = "CONSTANT" if frames[0] in holds else "LINEAR"
+            seed.type = "BREAKDOWN"
+            fcurve.update()
+            return
+        defaults = (("amplitude", seed.amplitude), ("back", seed.back), ("period", seed.period))
+        count -= 1
+    points.add(count)
+    co = np.empty(2 * len(frames), dtype=np.float32)
+    co[0::2] = frames
+    co[1::2] = values
+    for field in ("co", "handle_left", "handle_right"):
+        points.foreach_set(field, co)
+    points.foreach_set("interpolation", [
+        CONSTANT_INTERPOLATION if frame in holds else LINEAR_INTERPOLATION for frame in frames
+    ])
+    points.foreach_set("type", [BREAKDOWN_KEY] * len(frames))
+    for field, value in defaults:
+        points.foreach_set(field, np.full(len(frames), value, dtype=np.float32))
+    fcurve.update()
 
 
 # Replaces every key with linear ones. Used for shape keys the bridge computes
@@ -156,6 +189,7 @@ def rewrite_fcurve(fcurve, frames, values, key_type=None):
 # skipped because the bridge recreates them.
 def snapshot_outside(owners, low, high, sources=None, keep_all=None):
     saved = []
+    low, high = low - FRAME_EPSILON, high + FRAME_EPSILON
     for owner in owners:
         key = owner.as_pointer()
         slot = None
@@ -172,26 +206,37 @@ def snapshot_outside(owners, low, high, sources=None, keep_all=None):
                 continue
             # The bridge keys the IK constraints' influence itself (IK switches, solved legs);
             # keeping its old keys from outside the span would stretch the action's range.
-            if fcurve.data_path.endswith('.constraints["IK"].influence'):
+            if fcurve.data_path.endswith(('.constraints["IK"].influence',
+                                          f'.constraints["{TWIST_AIM}"].influence')):
                 continue
             points = []
             everything = keep_all is not None and keep_all(fcurve.data_path)
-            for point in fcurve.keyframe_points:
-                frame = point.co[0]
-                if everything or frame < low - FRAME_EPSILON or frame > high + FRAME_EPSILON:
-                    points.append(
-                        (
-                            frame,
-                            point.co[1],
-                            point.interpolation,
-                            point.easing,
-                            tuple(point.handle_left),
-                            tuple(point.handle_right),
-                            point.handle_left_type,
-                            point.handle_right_type,
-                            point.type,
-                        )
+            keyframes = fcurve.keyframe_points
+            selected = keyframes
+            if not everything and len(keyframes) > 16:
+                # Read coordinates in bulk. Only fetch the per-key RNA metadata for
+                # the points that will actually be restored.
+                coordinates = np.empty(2 * len(keyframes), dtype=np.float32)
+                keyframes.foreach_get("co", coordinates)
+                frames = coordinates[::2].astype(np.float64)
+                indices = np.flatnonzero((frames < low) | (frames > high))
+                selected = (keyframes[int(index)] for index in indices)
+            elif not everything:
+                selected = (point for point in keyframes if point.co[0] < low or point.co[0] > high)
+            for point in selected:
+                points.append(
+                    (
+                        point.co[0],
+                        point.co[1],
+                        point.interpolation,
+                        point.easing,
+                        tuple(point.handle_left),
+                        tuple(point.handle_right),
+                        point.handle_left_type,
+                        point.handle_right_type,
+                        point.type,
                     )
+                )
             if points:
                 group = fcurve.group.name if fcurve.group else ""
                 saved.append(
@@ -212,7 +257,7 @@ def fcurve_index(owner):
 
 # Re-inserts keys saved by snapshot_outside, recreating the fcurve when the import
 # discarded it. Returns how many keys were restored.
-def restore_points(saved):
+def restore_points(saved, *, preserve_close_keys=False):
     restored = 0
     tables = {}
     for owner, data_path, index, group, points in saved:
@@ -251,7 +296,11 @@ def restore_points(saved):
             point.handle_right_type = right_type
             point.handle_left = left
             point.handle_right = right
-        fcurve.update()
+        if preserve_close_keys:
+            fcurve.keyframe_points.sort()
+            fcurve.keyframe_points.handles_recalc()
+        else:
+            fcurve.update()
         restored += len(points)
     return restored
 
@@ -263,6 +312,19 @@ def frame_span(frames):
     if not frames:
         return math.inf, -math.inf
     return min(frames), max(frames)
+
+
+def offset_active_keys(owner, offset):
+    anim = owner.animation_data
+    if anim is None or anim.action is None:
+        return
+    for curve in iter_fcurves(anim.action, anim.action_slot):
+        for point in curve.keyframe_points:
+            left, right = point.handle_left.x, point.handle_right.x
+            point.co.x += offset
+            point.handle_left.x = left + offset
+            point.handle_right.x = right + offset
+        curve.update()
 
 
 # Blender 5 actions need a slot bound to the animated ID. Picks the first suitable
@@ -442,3 +504,14 @@ def describe_action(label, obj):
         len(fcurves),
         tuple(action.frame_range),
     )
+
+
+def frame_runs(frames):
+    """Group sorted consecutive frames into inclusive ranges."""
+    runs = []
+    for frame in frames:
+        if runs and frame == runs[-1][1] + 1:
+            runs[-1][1] = frame
+        else:
+            runs.append([frame, frame])
+    return [tuple(run) for run in runs]

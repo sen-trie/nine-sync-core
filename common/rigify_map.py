@@ -5,9 +5,14 @@
 # control or neither, so a limb's switch (IK_FK on its parent bone) picks which are used.
 # No bpy here.
 
-RIGIFY_FORMAT = 10
+RIGIFY_FORMAT = 16
 
 BIND_PROPERTY = "mmd_append_bind_mmd_rigify"
+SPLIT_SPINE_TWEAK = "tweak_spine.002"
+EYE_TARGETS = {
+    "eye.L": ("MCH-eye.L", "mmd_append_eye_fk.L"),
+    "eye.R": ("MCH-eye.R", "mmd_append_eye_fk.R"),
+}
 
 # Limb group -> the bone holding its IK_FK switch (0 is IK, 1 is FK).
 LIMB_OWNERS = {
@@ -37,12 +42,16 @@ CONTROLS = (
     ('グルーブ', 'groove', 'TORSO', 'any'),
     ('腰', 'torso', 'TORSO', 'any'),
     ('上半身', 'spine_fk.002', 'TORSO', 'fk'),
+    # MMD Tools Append's split spine drives DEF-spine.002 from this tweak.
+    ('上半身', SPLIT_SPINE_TWEAK, 'TORSO', 'any'),
     ('上半身2', 'spine_fk.003', 'TORSO', 'fk'),
     ('首', 'neck', 'TORSO', 'any'),
     ('頭', 'head', 'TORSO', 'any'),
     ('両目', 'mmd_append_eyes_fk', 'FACE', 'fk'),
     ('左目', 'mmd_append_eye_fk.L', 'FACE', 'fk'),
     ('右目', 'mmd_append_eye_fk.R', 'FACE', 'fk'),
+    ('左目', 'eye.L', 'FACE', 'any'),
+    ('右目', 'eye.R', 'FACE', 'any'),
     ('左肩', 'shoulder.L', 'TORSO', 'any'),
     ('左腕', 'upper_arm_fk.L', 'ARM_L', 'fk'),
     ('左ひじ', 'forearm_fk.L', 'ARM_L', 'fk'),

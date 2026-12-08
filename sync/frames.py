@@ -6,6 +6,14 @@ from .. import hooks
 INTERNAL_FRAMES_KEY = "internal_frames"
 
 
+def restore_scene_frame(scene, frame, subframe):
+    # Blender reports a negative subframe before zero, but frame_set takes a nonnegative offset.
+    if subframe < 0:
+        frame -= 1
+        subframe += 1
+    scene.frame_set(frame, subframe=subframe)
+
+
 # True while Core steps frames for its own solves, bakes and exports. FX reads the
 # same shared key to skip work that only matters for frames the user sees.
 def internal_frames_active():

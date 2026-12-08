@@ -114,12 +114,30 @@ def add_clip_strip(anim, action, track_name):
 # Turns the action the importer left active into the stable clip. An existing clip
 # gets the new content swapped in with user_remap so references and strips survive.
 # Then an NLA strip is ensured and the previously active action is restored.
-def place_clip(owner, clip, track_name, clip_name, active_before, keep_active=False):
+def place_clip(owner, clip, track_name, clip_name, active_before, keep_active=False, legacy_bake_start=None):
     anim = owner.animation_data
     fresh = anim.action if anim else None
     if fresh is None:
         log.warning("clip: importer left no action on '%s'", owner.name)
         return clip
+    aligned = {}
+    if clip is not None and (legacy_bake_start is not None or min(clip.frame_range[0], fresh.frame_range[0]) < 0
+                             or clip.get("ninesync_remap_time_aligned", False)):
+        for track, strip in strips_using(anim, clip):
+            if strip.scale != 1 or strip.use_reverse:
+                continue
+            offset = strip.frame_start - strip.action_frame_start
+            full_span = strip.repeat == 1 and not strip.use_animated_time
+            if abs(offset) < 1e-6:
+                aligned[strip.as_pointer()] = full_span and abs(strip.frame_end - strip.action_frame_end) < 1e-6
+            elif (legacy_bake_start is not None and track.name == track_name and len(track.strips) == 1
+                  and full_span and strip.frame_start == legacy_bake_start
+                  and strip.action_frame_start == clip.frame_range[0] < legacy_bake_start
+                  and strip.action_frame_end == clip.frame_range[1]
+                  and abs(strip.frame_end - strip.action_frame_end - offset) < 1e-6):
+                # Older remaps extended the action for an artist's early key
+                # while leaving the strip anchored at the first baked frame.
+                aligned[strip.as_pointer()] = True
     if clip is not None and clip != fresh:
         name = clip.name
         fake = clip.use_fake_user
@@ -141,6 +159,13 @@ def place_clip(owner, clip, track_name, clip_name, active_before, keep_active=Fa
     for _track, strip in existing:
         bind_slot(strip, clip)
         fit_strip(strip, clip)
+        align_end = aligned.get(strip.as_pointer())
+        if align_end is not None:
+            strip.frame_start = clip.frame_range[0]
+            if align_end:
+                # Moving the start can leave the strip longer than its action,
+                # causing Blender to wrap at the last authored key.
+                strip.frame_end = strip.action_frame_end
     if keep_active:
         bind_slot(anim, clip)
         log.info("clip '%s' stays the active action on '%s'", clip.name, owner.name)
@@ -163,6 +188,19 @@ def place_clip(owner, clip, track_name, clip_name, active_before, keep_active=Fa
         bind_slot(anim, restore)
         log.info("restored active action '%s' on '%s'", restore.name, owner.name)
     return clip
+
+
+def clear_empty_clip(owner, clip, track_names, active_before):
+    anim = owner.animation_data
+    if clip is not None:
+        for track, strip in strips_using(anim, clip):
+            if track.name in track_names:
+                track.strips.remove(strip)
+                if not track.strips:
+                    anim.nla_tracks.remove(track)
+    if active_before is not None and active_before != clip and not is_bridge_action(active_before):
+        anim.action = active_before
+        bind_slot(anim, active_before)
 
 
 # Undoes the temporary fake user set before an import. When the import failed
