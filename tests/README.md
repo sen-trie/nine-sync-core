@@ -6,6 +6,7 @@ Run from the repo root. Automated checks use generated inputs and the checked-in
 | ------------------------------ | ------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `check_static.py`              | Python 3.11+                                           | import layers, no FX imports, version consistency, current copy, `hooks.py` byte identity                                                                                                                       |
 | `t_i18n.py`                    | Python 3.11+                                           | the compiled UI dictionary parses, known locales, matching placeholders, catalogs excluded from the build |
+| `t_setup_review.py` | Blender or `bpy` | PMM review without FX, excluded model slots, optional FX probe and accessory selections |
 | `t_registration.py`            | Blender or `bpy`                                       | core alone, FX alone, both, every load and unload order, reload cycles, nothing left behind                                                                                                                     |
 | `t_integration_contract.py`    | Blender or `bpy`                                       | foreign-copy guard in both orders, aborted registration, preferences owner (standalone and a stand-in bundle), shared keys after File > Open, hook results, generator hooks and cancel, the internal-frame flag |
 | `t_log_redaction.py`           | Blender or `bpy`                                       | home-folder redaction in the `NineSyncLog` text: separators, boundaries, case, fail-open, saved and reopened log, trim                                                                                          |
@@ -27,6 +28,7 @@ FX is found through `NINESYNC_FX` or a sibling folder `nine-sync-fx` / `ninesync
 ```
 python tests/check_static.py
 python tests/t_i18n.py
+blender --background --factory-startup --python tests/t_setup_review.py
 blender --background --factory-startup --python tests/t_registration.py
 blender --background --factory-startup --python tests/t_hook_contract.py
 blender --background --factory-startup --python tests/t_log_redaction.py

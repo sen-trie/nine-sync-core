@@ -52,7 +52,7 @@ def find_root_for(model, scene):
 
 # Syncs the target list with the PMM's models: drops slots for models that are gone,
 # adds new ones, and re-matches targets that were deleted from the scene.
-def refresh_targets(settings, project):
+def refresh_targets(settings, project, assignments=None):
     scene = getattr(settings, "id_data", None) or bpy.context.scene
     wanted = [model_key(m) for m in project.models]
     log.info("PMM contains %d model(s): %s", len(wanted), wanted)
@@ -72,6 +72,11 @@ def refresh_targets(settings, project):
             present[key] = item
             log.info("added target slot %s", key)
         item.pmm_name = model.name or model.name_en or key
+        # Create New passes None to bypass automatic matching for this slot.
+        if assignments and key in assignments:
+            if item.target != assignments[key]:
+                item.target = assignments[key]
+            continue
         if item.target is not None and not target_usable(item.target, scene):
             log.warning(
                 "target '%s' for '%s' is stale (removed from the scene or has no armature); re-matching",

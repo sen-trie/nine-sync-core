@@ -3,6 +3,7 @@
 ## 0.10.1
 
 - Simplified the NineSync sidebar by showing sync controls only after import.
+- Added a confirmation popup that flags missing files and issues in the saved project before import.
 - Fixed accessory sync for PMM files with garbled names in the accessory name table.
 
 ## 0.10.0

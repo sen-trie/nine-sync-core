@@ -32,6 +32,7 @@ from .sync.solve_cache import clear as clear_solve_cache
 from .sync.tempfiles import sweep_stale_temp
 from .ui import CLASSES
 from .ui.panels.main import release_scale_icon
+from .ui.setup_review import draw_project_import, menu_import_project
 from .ui.preferences import (
     NineSyncPreferences,
     addon_preferences,
@@ -49,7 +50,7 @@ _install = {"registered": False, "classes": []}
 # Publishes the Core marker with this copy's package, so another copy can tell whose it is.
 def publish_core():
     hooks.register_core(ADDON_VERSION)
-    hooks.registry()["core"]["package"] = __package__
+    hooks.registry()["core"].update(package=__package__, draw_project_import=draw_project_import)
 
 
 # Another Core that is registered and is not this one: its Scene property is there, or its
@@ -117,6 +118,7 @@ def register():
         bpy.types.WindowManager.ninesync_rigify_only_missing = BoolProperty(
             name="Only Missing", description="List only the bones the PMM moves that no Rigify control follows"
         )
+        bpy.types.TOPBAR_MT_file_import.append(menu_import_project)
         publish_core()
         _install["registered"] = True
         remove_handlers()
@@ -153,6 +155,7 @@ def startup_check():
 # half way, so it tolerates anything missing.
 def teardown():
     release_scale_icon()
+    bpy.types.TOPBAR_MT_file_import.remove(menu_import_project)
     remove_handlers()
     marker = hooks.registry().get("core")
     if _install["registered"] and marker is not None and marker.get("package", __package__) == __package__:

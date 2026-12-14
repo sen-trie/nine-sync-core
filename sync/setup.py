@@ -16,7 +16,7 @@ _SCALAR_SDEF_SKIP = re.compile(
 )
 
 
-# True once any PMM model is linked to a Blender model; One-Click Setup is offered
+# True once any PMM model is linked to a Blender model; Import Project is offered
 # until then.
 def pmm_linked(settings):
     return any(item.target is not None for item in settings.targets)
@@ -123,17 +123,21 @@ def bind_pmx_sdef(root):
             # The bone cache spans evaluation graphs, but the deformed vertices do not.
             bpy.ops.mmd_tools.sdef_bind(use_skip=False)
     except RuntimeError as error:
-        log.warning("one-click setup: could not bind SDEF on '%s': %s", root.name, error)
+        log.warning("project import: could not bind SDEF on '%s': %s", root.name, error)
 
 
 # Reads the PMM's models into the target list, then imports each one no Blender model
 # matched and links it to its row. A PMM that uses one PMX twice gets two imports, one
 # per row. Returns (imported names, PMM names whose PMX was not found, failed names).
-def setup_models(settings, project, pmm_path, scale):
-    refresh_targets(settings, project)
+def setup_models(settings, project, pmm_path, scale, selected=None, assignments=None):
+    refresh_targets(settings, project, assignments)
     by_key = {model_key(m): m for m in project.models}
     imported, missing, failed = [], [], []
     for item in settings.targets:
+        if selected is not None:
+            item.enabled = item.key in selected
+            if not item.enabled:
+                continue
         if item.target is not None and target_usable(item.target):
             continue
         model = by_key.get(item.key)
@@ -141,7 +145,7 @@ def setup_models(settings, project, pmm_path, scale):
             continue
         path = find_model_file(model, pmm_path)
         if path is None:
-            log.warning("one-click setup: PMX for '%s' not found (%s)", item.pmm_name, model.path)
+            log.warning("project import: PMX for '%s' not found (%s)", item.pmm_name, model.path)
             missing.append(item.pmm_name)
             continue
         try:
@@ -159,5 +163,5 @@ def setup_models(settings, project, pmm_path, scale):
         item.target = root
         item.enabled = True
         imported.append(item.pmm_name)
-        log.info("one-click setup: imported '%s' from %s at scale %g as '%s'", item.pmm_name, path, scale, root.name)
+        log.info("project import: imported '%s' from %s at scale %g as '%s'", item.pmm_name, path, scale, root.name)
     return imported, missing, failed

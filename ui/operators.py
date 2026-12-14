@@ -10,7 +10,7 @@ from ..common.constants import REPORT_TEXT_NAME, UNIT_SCALE
 from ..common.logger import log
 from ..common.scene_utils import redraw_all
 from ..pmm import PmmError
-from ..project_readers import PROJECT_GLOB, read_project_file
+from ..project_readers import PROJECT_EXTENSIONS, PROJECT_GLOB, read_project_file
 from ..sync.accessory_export import refresh_prop_colors
 from ..sync.audio import describe_audio, find_audio_file
 from ..sync.clean import run_clean
@@ -24,6 +24,7 @@ from ..sync.root_motion import convert_root_motion
 from ..sync.scale import current_scale
 from ..sync.setup import setup_models
 from ..sync.targets import refresh_targets
+from .setup_review import SetupChoices, copy_options, fx_provider, review_token, rig_kind, selected
 from .helpers import draw_wrapped
 from .panels.preview import draw_preview
 from .preferences import addon_preferences, apply_import_scale
@@ -127,7 +128,7 @@ class MMDBRIDGE_OT_sync_now(Operator):
         context.window_manager.event_timer_remove(self._timer)
 
 
-# The scale One-Click Setup imports models at. With Sync Camera on it is always 1.0, the
+# The model import scale. With Sync Camera on it is always 1.0, the
 # one scale at which the camera's keyframe interpolation matches MMD. Otherwise the Set
 # Import Scale preference when it is on, else the Options scale (0.08 by default, the
 # same as mmd_tools' importer).
@@ -140,28 +141,32 @@ def setup_scale(settings):
     return settings.scale
 
 
-class NINESYNC_OT_one_click_setup(Operator):
+class NINESYNC_OT_one_click_setup(SetupChoices, Operator):
     bl_idname = "ninesync.one_click_setup"
     bl_label = "Import Project"
-    bl_description = "Read the PMM, import every model it uses that is not in the scene yet with mmd_tools, link them and sync. Imports at scale 1.0 while Sync Camera is on, so the camera matches MMD; otherwise at the import scale. Accessories and effects follow when NineSync: FX is installed"
-    bl_options = {"REGISTER", "UNDO"}
+    bl_description = "Review the PMM, import selected models with mmd_tools, link them and sync. Imports at scale 1.0 while Sync Camera is on, so the camera matches MMD; otherwise at the import scale. Accessories and effects follow when NineSync: FX is installed"
+    bl_options = {"UNDO"}
 
+    browse_pmm: BoolProperty(options={"HIDDEN", "SKIP_SAVE"})
     filepath: StringProperty(subtype="FILE_PATH", options={"SKIP_SAVE"})
-    filter_glob: StringProperty(default=PROJECT_GLOB, options={"HIDDEN"})
+    filter_glob: StringProperty(default=PROJECT_GLOB, options={"HIDDEN", "SKIP_SAVE"})
 
     @classmethod
     def poll(cls, context):
         return mmd_tools_available() and not sync_running()
 
-    # Asks for a PMM only when the Source PMM field does not point at one.
     def invoke(self, context, event):
         if refuse_if_outdated(self, context):
             return {"CANCELLED"}
-        path = bpy.path.abspath(context.scene.mmd_bridge.filepath)
-        if os.path.isfile(path):
+        # A viewport drop supplies its own path, even in an already linked scene.
+        path = bpy.path.abspath(self.filepath or context.scene.mmd_bridge.filepath)
+        self._interactive = True
+        if self.browse_pmm:
+            self.filter_glob = "*.pmm"
+        elif os.path.isfile(path):
             self.filepath = path
             return self.execute(context)
-        self.filepath = path or "project.pmm"
+        self.filepath = (self.filepath if self.browse_pmm else path) or "project.pmm"
         context.window_manager.fileselect_add(self)
         return {"RUNNING_MODAL"}
 
@@ -170,39 +175,71 @@ class NINESYNC_OT_one_click_setup(Operator):
             return {"CANCELLED"}
         settings = context.scene.mmd_bridge
         path = bpy.path.abspath(self.filepath or settings.filepath)
+        allowed = (".pmm",) if self.browse_pmm else PROJECT_EXTENSIONS
+        if not path.lower().endswith(allowed):
+            self.report({"ERROR"}, "Choose a project file ending in " + ", ".join(allowed))
+            return {"CANCELLED"}
         if not os.path.isfile(path):
-            self.report({"ERROR"}, "PMM file not found")
+            self.report({"ERROR"}, "Project file not found")
             return {"CANCELLED"}
         try:
+            stamp = os.stat(path).st_mtime_ns
             project = read_project_file(path)
         except (OSError, PmmError) as error:
             self.report({"ERROR"}, str(error))
-            log.error("one-click setup failed: %s", error)
+            log.error("project import failed: %s", error)
             return {"CANCELLED"}
-        log.info("One-Click Setup pressed for %s", path)
+        choices = None
+        assignments = {}
+        if self.reviewed:
+            provider = fx_provider()
+            if self.reviewed != review_token(stamp, provider):
+                self.report({"WARNING"}, "Project or FX changed. Open Import Project again.")
+                return {"CANCELLED"}
+            choices = selected(self.models)
+            for item in self.models:
+                if item.key not in choices:
+                    continue
+                root = context.scene.objects.get(item.rig_name) if item.source == "RIG" else None
+                if item.source == "RIG" and not rig_kind(root, context.scene):
+                    self.report({"WARNING"}, "The selected rig is no longer available. Open Import Project again.")
+                    return {"CANCELLED"}
+                if root is not None and root in assignments.values():
+                    self.report({"WARNING"}, "Select a different rig for each model.")
+                    return {"CANCELLED"}
+                assignments[item.key] = root
+            if provider:
+                provider.apply_selection(context.scene, project, selected(self.accessories), selected(self.effects))
+            settings.sync_camera = self.sync_camera
+            settings.sync_light = self.sync_light
+            settings.sync_audio = self.sync_audio
+            copy_options(self, settings)
+        elif getattr(self, "_interactive", False):
+            return self.review(context, project, path, stamp)
+        log.info("Importing project %s", path)
         if os.path.normcase(bpy.path.abspath(settings.filepath)) != os.path.normcase(path):
             settings.filepath = path
         scale = setup_scale(settings)
         settings.scale = scale
-        imported, missing, failed = setup_models(settings, project, path, scale)
+        imported, missing, failed = setup_models(settings, project, path, scale, choices, assignments)
         others = sorted(
             t.target.name
             for t in settings.targets
-            if t.target is not None
+            if t.enabled and t.target is not None
             and t.pmm_name not in imported
             and abs(t.target.empty_display_size * 0.2 - scale) > 1e-6
         )
         if others:
             self.report({"WARNING"}, rpt_("Already in the scene at another scale than %g, so their motion will not line up: %s") % (scale, ", ".join(others)))
         settings.pmm_accessory_count = len(project.accessories)
-        if find_audio_file(project, settings):
+        if not self.reviewed and find_audio_file(project, settings):
             settings.sync_audio = True
         settings.audio_note = describe_audio(project, settings)
         clear_analysis()
         self.report(
             {"INFO"},
             rpt_("Imported %d model(s) at scale %g, %d already in the scene")
-            % (len(imported), scale, len(project.models) - len(imported) - len(missing) - len(failed)),
+            % (len(imported), scale, sum(t.enabled and t.target is not None for t in settings.targets) - len(imported)),
         )
         if missing:
             self.report({"WARNING"}, rpt_("PMX not found for: %s") % ", ".join(missing))
@@ -211,6 +248,17 @@ class NINESYNC_OT_one_click_setup(Operator):
         bpy.ops.ninesync.sync_now("EXEC_DEFAULT" if bpy.app.background else "INVOKE_DEFAULT")
         redraw_all()
         return {"FINISHED"}
+
+
+class NINESYNC_FH_project(bpy.types.FileHandler):
+    bl_idname = "NINESYNC_FH_project"
+    bl_label = "NineSync Project"
+    bl_import_operator = NINESYNC_OT_one_click_setup.bl_idname
+    bl_file_extensions = ";".join(PROJECT_EXTENSIONS)
+
+    @classmethod
+    def poll_drop(cls, context):
+        return context.area is not None and context.area.type == "VIEW_3D" and NINESYNC_OT_one_click_setup.poll(context)
 
 
 class NINESYNC_OT_preview(Operator):

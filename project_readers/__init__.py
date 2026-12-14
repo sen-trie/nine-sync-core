@@ -9,7 +9,8 @@ from .mms import read_pmm_source, resolve_reference_paths
 from .nanoem import MAX_PROJECT, read_nanoem
 
 
-PROJECT_GLOB = "*.pmm;*.mmdxproj;*.nmm;*.nma"
+PROJECT_EXTENSIONS = (".pmm", ".mmdxproj", ".nmm", ".nma")
+PROJECT_GLOB = ";".join("*" + ext for ext in PROJECT_EXTENSIONS)
 
 
 def format_label(project):

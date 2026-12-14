@@ -213,9 +213,8 @@ class MMDBridgeExportProp(PropertyGroup):
     show_colors: BoolProperty(name="Colors", default=False)
 
 
-class MMDBridgeSettings(PropertyGroup):
-    filepath: StringProperty(name="PMM File", subtype="FILE_PATH")
-    status: StringProperty(default="Idle")
+# Shared by the saved scene and the temporary import review.
+class ImportOptions:
     auto_scale: BoolProperty(
         name="Auto Scale From Model",
         description="Use the scale the first enabled model was imported with in mmd_tools",
@@ -227,8 +226,6 @@ class MMDBridgeSettings(PropertyGroup):
         default=0.08,
         min=0.001,
     )
-    scale_warning_dismissed_for: FloatProperty(default=-1.0)
-    pmm_accessory_count: IntProperty(default=0, options={"HIDDEN"})
     use_physics_vmd: BoolProperty(
         name="MMDBridge Physics (Experimental)",
         description="Layer a VMD baked with MMDBridge above the PMM clip to reproduce MMD's own rigid body results",
@@ -239,26 +236,11 @@ class MMDBridgeSettings(PropertyGroup):
         description="PMM keyframes are 30 fps. Scale every key frame by scene fps / 30 so motion keeps its real speed in a scene with a different frame rate",
         default=True,
     )
-    sync_audio: BoolProperty(
-        name="Sync Audio",
-        description="Add the audio file stored in the PMM to the video sequencer, starting at frame 0, as MMD plays it",
-        default=False,
-    )
-    audio_path: StringProperty(
-        name="Audio File",
-        description="Audio file to use instead of the one stored in the PMM. Leave empty to use the PMM path, then the PMM folder",
-        subtype="FILE_PATH",
-    )
-    audio_note: StringProperty()
     uv_morphs: BoolProperty(
         name="UV Morphs",
         description="Apply UV morphs, including the ones inside group morphs, by offsetting the base texture in the material nodes. Needed for effects such as the > < eyes",
         default=True,
     )
-    sync_camera: BoolProperty(name="Sync Camera", default=True)
-    sync_light: BoolProperty(name="Sync Light", default=True)
-    # Camera and light counterpart of MMDBridgeTarget.sync_record.
-    scene_record: StringProperty(options={"HIDDEN"})
     sync_visibility: BoolProperty(
         name="Sync Model Visibility",
         description="Hide and show each model's meshes where the PMM hides and shows the model, in the viewport and in renders. The keys play from their own NLA track, so your own visibility keys stay on top",
@@ -284,6 +266,28 @@ class MMDBridgeSettings(PropertyGroup):
         description="Also inherit the bone rotation, not only its position",
         default=True,
     )
+
+
+class MMDBridgeSettings(ImportOptions, PropertyGroup):
+    filepath: StringProperty(name="PMM File", subtype="FILE_PATH")
+    status: StringProperty(default="Idle")
+    scale_warning_dismissed_for: FloatProperty(default=-1.0)
+    pmm_accessory_count: IntProperty(default=0, options={"HIDDEN"})
+    sync_audio: BoolProperty(
+        name="Sync Audio",
+        description="Add the audio file stored in the PMM to the video sequencer, starting at frame 0, as MMD plays it",
+        default=False,
+    )
+    audio_path: StringProperty(
+        name="Audio File",
+        description="Audio file to use instead of the one stored in the PMM. Leave empty to use the PMM path, then the PMM folder",
+        subtype="FILE_PATH",
+    )
+    audio_note: StringProperty()
+    sync_camera: BoolProperty(name="Sync Camera", default=True)
+    sync_light: BoolProperty(name="Sync Light", default=True)
+    # Camera and light counterpart of MMDBridgeTarget.sync_record.
+    scene_record: StringProperty(options={"HIDDEN"})
     inspect_model: EnumProperty(
         name="Model",
         description="PMM model shown in the PMM Motion Inspector",

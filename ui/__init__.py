@@ -1,4 +1,6 @@
+from .setup_review import NineSyncSetupItem, NINESYNC_UL_setup
 from .operators import (
+    NINESYNC_FH_project,
     MMDBRIDGE_OT_clean,
     MMDBRIDGE_OT_copy_report,
     MMDBRIDGE_OT_dismiss_scale_warning,
@@ -51,6 +53,8 @@ from .properties import (
 # Registration order matters: property groups before what uses them, parent
 # panels before their children.
 CLASSES = (
+    NineSyncSetupItem,
+    NINESYNC_UL_setup,
     MMDBridgeControlName,
     MMDBridgeFreeBone,
     MMDBridgeRemapSlot,
@@ -63,6 +67,7 @@ CLASSES = (
     MMDBridgeSettings,
     MMDBRIDGE_OT_sync_now,
     NINESYNC_OT_one_click_setup,
+    NINESYNC_FH_project,
     NINESYNC_OT_preview,
     MMDBRIDGE_OT_scan,
     MMDBRIDGE_OT_clean,
