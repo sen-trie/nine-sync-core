@@ -1,4 +1,4 @@
-ADDON_VERSION = (0, 10, 0)
+ADDON_VERSION = (0, 10, 1)
 
 bl_info = {
     "name": "NineSync: PMM Bridge",

@@ -280,6 +280,24 @@ acc.additive = False
 out = pmm.parse_pmm(writer.build_pmm(template, [], base.camera_keys, accessories=[acc]))
 checks.check("plain accessory stays plain", [a.additive for a in out.accessories] == [False])
 
+acc.name = "カモメ町1.02_n.x"
+acc.path = "C:\\Accessory\\カモメ町1.02_n.x"
+section = bytearray(writer.write_accessories([acc]))
+name_start = 6
+record_start = name_start + pmm.ACCESSORY_NAME_LENGTH
+section[name_start:record_start] = writer.fixed_string("garbled.x", pmm.ACCESSORY_NAME_LENGTH)
+recovered, = pmm.read_accessories(pmm.Reader(section))
+checks.check("accessory record survives a mismatched name table",
+             (recovered.index, recovered.name, recovered.path, recovered.keys)
+             == (acc.index, acc.name, acc.path, acc.keys))
+section[record_start] = 255
+try:
+    pmm.read_accessories(pmm.Reader(section))
+except pmm.PmmError as error:
+    checks.check("invalid accessory slot and name mismatch rejected", "out of sync" in str(error))
+else:
+    checks.check("invalid accessory slot and name mismatch rejected", False)
+
 # C6: play range bytes, and applying only what MMD switched on.
 block = bytearray(28)
 block[17], block[18], block[19] = 1, 1, 0

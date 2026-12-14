@@ -693,14 +693,16 @@ def read_accessories(reader):
     reader.u8()
     reader.i32()
     count = reader.u8()
-    names = [reader.fixed_string(ACCESSORY_NAME_LENGTH) for _ in range(count)]
+    names = {reader.fixed_string(ACCESSORY_NAME_LENGTH) for _ in range(count)}
     found = []
     seen = set()
     for position in range(count):
         acc = PmmAccessory()
         acc.index = reader.u8()
         acc.name = reader.fixed_string(ACCESSORY_NAME_LENGTH)
-        if acc.index in seen or acc.name not in names:
+        # Some PMMs mangle the name table while keeping the records intact.
+        # A valid slot can identify its record independently of the table name.
+        if acc.index in seen or (acc.index >= count and acc.name not in names):
             raise PmmError(
                 "accessory record %d out of sync (index %d, name %r)"
                 % (position, acc.index, acc.name)

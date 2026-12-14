@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.10.1
+
+- Fixed accessory sync for PMM files with garbled names in the accessory name table.
+
 ## 0.10.0
 
 - With **Use SDEF** enabled, One-Click Setup applies the model’s skinning settings.
