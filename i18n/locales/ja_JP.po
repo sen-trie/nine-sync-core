@@ -140,8 +140,11 @@ msgstr "仕上げ中"
 #. kind: report
 #: sync/engine.py:287
 #, fuzzy
-msgid "Synced %d item(s)"
+msgid "Synced %d items"
 msgstr "%d件を同期しました"
+
+msgid "Synced 1 item"
+msgstr "1件を同期しました"
 
 # Machine-drafted pilot; needs review by a native speaker before the fuzzy flag is removed.
 #. kind: report
@@ -294,15 +297,18 @@ msgstr "%s を入手"
 #. kind: label
 #: ui/helpers.py:52
 #, fuzzy
-msgid "This PMM has %d accessory(ies)"
-msgstr "このPMMには%d個のアクセサリーがあります"
+msgid "Detected 1 accessory"
+msgstr "1個のアクセサリーを検出しました"
+
+msgid "Detected %d accessories"
+msgstr "%d個のアクセサリーを検出しました"
 
 # Machine-drafted pilot; needs review by a native speaker before the fuzzy flag is removed.
 #. kind: label
 #: ui/helpers.py:55
 #, fuzzy
-msgid "Install NineSync: FX to import them and their MME effects."
-msgstr "それらとMMEエフェクトをインポートするには、NineSync: FXをインストールしてください。"
+msgid "Install NineSync FX to import accessories and effects."
+msgstr "アクセサリーとエフェクトをインポートするには、NineSync FXをインストールしてください。"
 
 # Machine-drafted pilot; needs review by a native speaker before the fuzzy flag is removed.
 #. kind: label
@@ -357,8 +363,8 @@ msgstr "PMMファイルが見つかりません"
 #. kind: label
 #: ui/operators.py:144
 msgctxt "Operator"
-msgid "One-Click Setup"
-msgstr ""
+msgid "Import Project"
+msgstr "プロジェクトをインポート"
 
 #. kind: tooltip
 #: ui/operators.py:145
@@ -426,8 +432,8 @@ msgstr "モデルを読み込む"
 #. kind: report
 #: ui/operators.py:268
 #, fuzzy
-msgid "Found %d model(s), %d accessory(ies)"
-msgstr "%d個のモデル、%d個のアクセサリーが見つかりました"
+msgid "Models found: %d, accessories found: %d"
+msgstr "モデル数：%d、アクセサリー数：%d"
 
 # Machine-drafted pilot; needs review by a native speaker before the fuzzy flag is removed.
 #. kind: label
@@ -546,7 +552,7 @@ msgstr "%s にクリーンしました"
 #. kind: report
 #: ui/operators.py:352
 #, fuzzy
-msgid "Removed %d clip(s), %d UV key(s), %d rig(s), %d accessory(ies), %d audio strip(s); reset %d channel(s)"
+msgid "Removed clips: %d, UV keys: %d, rigs: %d, accessories: %d, audio strips: %d. Channels reset: %d"
 msgstr "%d個のクリップ、%d個のUVキー、%d個のリグ、%d個のアクセサリー、%d個のオーディオストリップを削除し、%d個のチャンネルをリセットしました"
 
 # Machine-drafted pilot; needs review by a native speaker before the fuzzy flag is removed.
@@ -848,8 +854,8 @@ msgstr "元のPMM:"
 #. kind: label
 #: ui/panels/main.py:68
 #, fuzzy
-msgid "Scale is %.3f, not %.1f"
-msgstr "スケールは %.3f です (%.1f ではありません)"
+msgid "Import scale is %g, not %.1f"
+msgstr "インポートスケールは %g です (%.1f ではありません)"
 
 # Machine-drafted pilot; needs review by a native speaker before the fuzzy flag is removed.
 #. kind: label
@@ -862,7 +868,7 @@ msgstr "距離スケールが異なるため、カメラのキーフレーム補
 #. kind: label
 #: ui/panels/main.py:78
 #, fuzzy
-msgid "Import at Scale 1.0 From Now On"
+msgid "Use Scale 1.0 for Future Imports"
 msgstr "今後スケール1.0でインポート"
 
 # Machine-drafted pilot; needs review by a native speaker before the fuzzy flag is removed.
@@ -1042,8 +1048,8 @@ msgstr "変更されたPMXモデル (%d)"
 #. kind: label
 #: ui/panels/preview.py:117
 #, fuzzy
-msgid "No PMX model changed since the last sync"
-msgstr "前回の同期以降、変更されたPMXモデルはありません"
+msgid "PMM unchanged since last sync"
+msgstr "前回の同期以降、PMMに変更はありません"
 
 # Machine-drafted pilot; needs review by a native speaker before the fuzzy flag is removed.
 #. kind: label

@@ -20,7 +20,7 @@ class NINESYNC_PT_tools(Panel):
 
     @classmethod
     def poll(cls, context):
-        return not settings_outdated(context.scene) and mmd_tools_available()
+        return not settings_outdated(context.scene) and bool(context.scene.mmd_bridge.filepath) and mmd_tools_available()
 
     def draw(self, context):
         layout = self.layout

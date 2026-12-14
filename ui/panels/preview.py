@@ -4,8 +4,8 @@ from bpy.app.translations import pgettext_iface as iface_, pgettext_n as n_
 from ...common.constants import NINESYNC_CATEGORY
 from ...sync.analysis import current_analysis
 from ...sync.engine import sync_running
-from ...sync.plan import BLOCKED, CREATE, PART_LABELS, SKIP, UPDATE
-from ..helpers import draw_wrapped
+from ...sync.plan import BLOCKED, CREATE, PART_LABELS, SKIP, UNCHANGED_REASON, UPDATE
+from ..helpers import ProjectPanel, draw_wrapped
 
 
 LIST_LIMIT = 6
@@ -96,11 +96,13 @@ def draw_blocked(layout, blocked):
         draw_wrapped(box, "%s: %s" % (item.pmm_name, reason), PREVIEW_WRAP)
 
 
-def draw_unchanged(layout, items):
+def draw_unchanged(layout, items, summarized=False):
     flow = layout.column_flow(columns=2 if len(items) > UNCHANGED_COLUMN_AT else 1)
     for item in items:
         edited = any("edits" in part.reason for part in item.parts.values())
-        note = iface_("Unchanged, your edits are kept") if edited else iface_("Unchanged")
+        if summarized and not edited:
+            continue
+        note = iface_("Your edits are kept") if edited else iface_("Unchanged")
         flow.label(text="%s (%s)" % (item.pmm_name, note))
     for item in items:
         for warning in item.warnings:
@@ -115,39 +117,48 @@ def draw_preview(layout, scene):
     if result is None or result.error or result.plan is None:
         draw_wrapped(layout, result.error if result else iface_("Nothing to preview"), PREVIEW_WRAP)
         return
-    if result.producer:
-        layout.label(text=result.producer)
-        for message in result.diagnostics:
-            draw_wrapped(layout, message, PREVIEW_WRAP)
     selected = [item for item in result.plan.items if item.selected]
     changed = [item for item in selected if item.run_parts]
     unchanged = [item for item in selected if not item.run_parts and item.operation == SKIP]
     blocked = [item for item in selected if item.operation == BLOCKED or (
         item.run_parts and any(p.operation == BLOCKED for p in item.parts.values())
     )]
-    layout.label(text=iface_("Changed PMX Models (%d)") % len(changed))
-    if not changed:
-        layout.label(text="No PMX model changed since the last sync")
+    tracks = list(result.plan.scene.values())
+    summarized = (
+        not changed and not blocked and all(part.operation == SKIP for part in tracks)
+        and (bool(unchanged) or any(part.fingerprint for part in tracks))
+    )
+    if summarized:
+        layout.label(text=UNCHANGED_REASON, icon="CHECKMARK")
+    if result.producer:
+        layout.label(text=result.producer)
+        for message in result.diagnostics:
+            draw_wrapped(layout, message, PREVIEW_WRAP)
+    if changed:
+        layout.label(text=iface_("Changed PMX Models (%d)") % len(changed))
     for item in changed:
         draw_changed_item(layout, item)
     if blocked:
         draw_blocked(layout, blocked)
     if unchanged:
-        layout.separator()
-        draw_unchanged(layout, unchanged)
+        if not summarized:
+            layout.separator()
+        draw_unchanged(layout, unchanged, summarized)
     left_out = len(result.plan.items) - len(selected)
     if left_out:
         layout.label(text=iface_("%d PMX model(s) not selected") % left_out)
-    if result.plan.scene:
+    if summarized:
+        tracks = [part for part in tracks if part.warnings or part.reason != UNCHANGED_REASON]
+    if tracks:
         layout.separator()
-        draw_scene(layout, result.plan.scene)
+        draw_scene(layout, tracks)
 
 
 # Camera and light, each with its own decision; a running one shows before and after
 # like a model part.
-def draw_scene(layout, scene_plan):
+def draw_scene(layout, tracks):
     layout.label(text="Camera and Light")
-    for part in scene_plan.values():
+    for part in tracks:
         if part.runs:
             box = layout.box()
             draw_part_change(box, part)
@@ -155,23 +166,24 @@ def draw_scene(layout, scene_plan):
         row = layout.row()
         row.alert = part.operation == BLOCKED
         row.label(text="%s: %s" % (iface_(PART_LABELS[part.part]), iface_(part.operation)), icon=OPERATION_ICON[part.operation])
-        note = layout.column()
-        note.scale_y = 0.85
-        draw_wrapped(note, part.reason, PREVIEW_WRAP)
+        if part.reason != UNCHANGED_REASON:
+            note = layout.column()
+            note.scale_y = 0.85
+            draw_wrapped(note, part.reason, PREVIEW_WRAP)
         for warning in part.warnings:
             alert = layout.column()
             alert.alert = True
             draw_wrapped(alert, warning, PREVIEW_WRAP)
 
 
-class NINESYNC_PT_inspector(Panel):
+class NINESYNC_PT_inspector(ProjectPanel, Panel):
     bl_label = "PMM Motion Inspector"
     bl_idname = "NINESYNC_PT_inspector"
     bl_space_type = "VIEW_3D"
     bl_region_type = "UI"
     bl_category = NINESYNC_CATEGORY
     bl_parent_id = "NINESYNC_PT_main"
-    bl_order = 0
+    bl_order = 4
     bl_options = {"DEFAULT_CLOSED"}
 
     def draw(self, context):

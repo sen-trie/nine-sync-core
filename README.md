@@ -18,19 +18,19 @@ This repository is part of the [combined NineSync extension](https://github.com/
 ## Getting started
 
 1. In the **3D Viewport**, press **N** and open the **NineSync** tab.
-2. Select your project and configure the model targets.
-3. Click **Sync Now** to import or update animations.
+2. Click **Import Project**, select your project file.
+3. Click **Sync Now** to update animations.
 4. Use **Preview** to review changes before syncing, or **PMM Motion Inspector** to see how motion is assigned.
 
 **Sync Now** skips unchanged clips and generally preserves edits to those clips in Blender. Use **Force Resync** when you want to replace a clip with the MMD version.
 
 ### MMDX12 Studio projects
 
-Open a Studio `.mmdxproj` with **One-Click Setup**. Keep its referenced VMD files next to the manifest and preserve the relative paths to model and audio files when moving the project. Each Studio model slot gets its own Blender target. Core syncs static and animated PMX and PMD prop placement, including parent switches, visibility and keyed material opacity. NineSync FX handles supported `.x` accessory tracks. Preview reports Studio channels that require the original editor. NineSync reads the project and its motion files without writing to them.
+Open a Studio `.mmdxproj` with **Import Project**. Keep its referenced VMD files next to the manifest and preserve the relative paths to model and audio files when moving the project. Each Studio model slot gets its own Blender target. Core syncs static and animated PMX and PMD prop placement, including parent switches, visibility and keyed material opacity. NineSync FX handles supported `.x` accessory tracks. Preview reports Studio channels that require the original editor. NineSync reads the project and its motion files without writing to them.
 
 ### nanoem projects
 
-Open a nanoem `.nmm` or `.nma` with **One-Click Setup**. Keep the referenced models and motion files with an NMM project. NineSync extracts assets from an NMA into a project cache within Blender's user data directory. Model motion, the shared camera, global light and audio use the Core sync path. NineSync also reads the saved shared camera and light when the project has no keys for them. Orthographic framing uses Blender's render aspect and preserves artist scale animation. Supported `.x` accessories use NineSync FX.
+Open a nanoem `.nmm` or `.nma` with **Import Project**. Keep the referenced models and motion files with an NMM project. NineSync extracts assets from an NMA into a project cache within Blender's user data directory. Model motion, the shared camera, global light and audio use the Core sync path. NineSync also reads the saved shared camera and light when the project has no keys for them. Orthographic framing uses Blender's render aspect and preserves artist scale animation. Supported `.x` accessories use NineSync FX.
 
 For a PMM converted to NMM or NMA, enable **PMM Bone Visibility for nanoem** in **Options**, then run **Sync Now**. NineSync uses the source PMX to apply stock MMD's hidden FK playback rules. Keep the option off for native nanoem playback.
 

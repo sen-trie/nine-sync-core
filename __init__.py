@@ -31,6 +31,7 @@ from .sync.frames import clear_internal_frames
 from .sync.solve_cache import clear as clear_solve_cache
 from .sync.tempfiles import sweep_stale_temp
 from .ui import CLASSES
+from .ui.panels.main import release_scale_icon
 from .ui.preferences import (
     NineSyncPreferences,
     addon_preferences,
@@ -151,6 +152,7 @@ def startup_check():
 # Removes only what this copy registered. Also the rollback of a register() that failed
 # half way, so it tolerates anything missing.
 def teardown():
+    release_scale_icon()
     remove_handlers()
     marker = hooks.registry().get("core")
     if _install["registered"] and marker is not None and marker.get("package", __package__) == __package__:

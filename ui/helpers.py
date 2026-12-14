@@ -5,6 +5,13 @@ from bpy.app.translations import pgettext_iface as iface_
 from .. import hooks
 from ..common.constants import FX_URL, WRAP_CHAR, WRAP_MARGIN
 from ..sync.mmd_tools_link import missing_dependencies
+from .relink import settings_outdated
+
+
+class ProjectPanel:
+    @classmethod
+    def poll(cls, context):
+        return not settings_outdated(context.scene) and bool(context.scene.mmd_bridge.filepath)
 
 
 _status_icons = {}
@@ -48,11 +55,10 @@ def draw_fx_notice(layout, settings):
     if settings.pmm_accessory_count <= 0 or hooks.fx_installed():
         return
     box = layout.box()
-    box.label(
-        text=iface_("This PMM has %d accessory(ies)") % settings.pmm_accessory_count,
-        icon="INFO",
-    )
-    draw_wrapped(box, iface_("Install NineSync: FX to import them and their MME effects."))
+    count = settings.pmm_accessory_count
+    text = iface_("Detected 1 accessory") if count == 1 else iface_("Detected %d accessories") % count
+    box.label(text=text, icon="INFO")
+    draw_wrapped(box, iface_("Install NineSync FX to import accessories and effects."))
     if FX_URL:
         box.operator("wm.url_open", text="Get NineSync: FX", icon="URL").url = FX_URL
 

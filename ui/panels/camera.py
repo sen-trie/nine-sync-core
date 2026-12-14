@@ -1,9 +1,10 @@
 from bpy.types import Panel
 
 from ...common.constants import NINESYNC_CATEGORY
+from ..helpers import ProjectPanel
 
 
-class MMDBRIDGE_PT_camera(Panel):
+class MMDBRIDGE_PT_camera(ProjectPanel, Panel):
     bl_label = "Camera & Light"
     bl_idname = "NINESYNC_PT_camera"
     bl_space_type = "VIEW_3D"

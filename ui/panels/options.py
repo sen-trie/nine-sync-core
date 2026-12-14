@@ -4,9 +4,10 @@ from bpy.app.translations import pgettext_iface as iface_
 
 from ...common.constants import NINESYNC_CATEGORY
 from ...common.scene_utils import fps_differs, scene_fps
+from ..helpers import ProjectPanel
 
 
-class MMDBRIDGE_PT_options(Panel):
+class MMDBRIDGE_PT_options(ProjectPanel, Panel):
     bl_label = "Options"
     bl_idname = "NINESYNC_PT_options"
     bl_space_type = "VIEW_3D"

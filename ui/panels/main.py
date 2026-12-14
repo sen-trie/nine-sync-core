@@ -1,3 +1,4 @@
+import bpy
 from bpy.types import Panel
 from bpy.app.translations import pgettext_iface as iface_
 
@@ -22,6 +23,31 @@ from ..helpers import (
 from ..relink import STALE_SETTINGS_MESSAGE, schedule_relink, settings_outdated
 
 
+_scale_icon = None
+
+
+def scale_warning_icon():
+    global _scale_icon
+    if _scale_icon is None:
+        # Blender's status icons inherit the text color. Draw an amber triangle
+        # with a dark exclamation mark without altering the user's theme.
+        triangle = bytes((6, 20, 250, 20, 128, 240))
+        stem = bytes((114, 90, 142, 90, 142, 164, 114, 90, 142, 164, 114, 164))
+        dot = bytes((114, 45, 142, 45, 142, 73, 114, 45, 142, 73, 114, 73))
+        colors = bytes((255, 179, 36, 255)) * 3 + bytes((35, 28, 16, 255)) * 12
+        # Geometry icons use a two-unit canvas. Center the glyph in its first slot.
+        coords = bytes(v // 2 + (64 if i % 2 else 0) for i, v in enumerate(triangle + stem + dot))
+        _scale_icon = bpy.app.icons.new_triangles((0, 255), coords, colors)
+    return _scale_icon
+
+
+def release_scale_icon():
+    global _scale_icon
+    if _scale_icon is not None:
+        bpy.app.icons.release(_scale_icon)
+        _scale_icon = None
+
+
 class MMDBRIDGE_PT_main(Panel):
     bl_label = NINESYNC_MAIN_LABEL
     bl_idname = "NINESYNC_PT_main"
@@ -42,14 +68,19 @@ class MMDBRIDGE_PT_main(Panel):
         draw_dependency_notices(layout)
         if not mmd_tools_available():
             return
-        layout.label(text="Source PMM:")
-        layout.prop(settings, "filepath", text="")
         running = sync_running()
-        if not pmm_linked(settings):
+        if settings.filepath:
+            layout.label(text="Source PMM:")
+            layout.prop(settings, "filepath", text="")
+        # Allow another import attempt if none of the project's models linked.
+        if not settings.filepath or (settings.targets and not pmm_linked(settings)):
             setup = layout.row()
             setup.enabled = not running
             setup.scale_y = 1.5
             setup.operator("ninesync.one_click_setup", icon="IMPORT")
+        if not settings.filepath:
+            layout.operator("ninesync.copy_report", icon="COPYDOWN")
+            return
         row = layout.row(align=True)
         row.enabled = not running
         row.scale_y = 1.5
@@ -63,10 +94,9 @@ class MMDBRIDGE_PT_main(Panel):
         if scale_warning_active(settings):
             box = layout.box()
             header = box.row()
-            header.alert = True
             header.label(
-                text=iface_("Scale is %.3f, not %.1f") % (current_scale(settings), UNIT_SCALE),
-                icon="ERROR",
+                text=iface_("Import scale is %g, not %.1f") % (current_scale(settings), UNIT_SCALE),
+                icon_value=scale_warning_icon(),
             )
             header.operator(
                 "ninesync.dismiss_scale_warning", text="", icon="X", emboss=False
@@ -75,7 +105,7 @@ class MMDBRIDGE_PT_main(Panel):
                 box,
                 iface_("Camera keyframe interpolation may not match MMD exactly because of the different distance scale."),
             )
-            fix = box.operator("ninesync.set_import_scale", text="Import at Scale 1.0 From Now On", icon="IMPORT")
+            fix = box.operator("ninesync.set_import_scale", text="Use Scale 1.0 for Future Imports", icon="IMPORT")
             fix.scale = UNIT_SCALE
             fix.dismiss = True
         header, box = layout.panel("ninesync_models", default_closed=False)

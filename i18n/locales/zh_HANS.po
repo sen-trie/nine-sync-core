@@ -102,8 +102,11 @@ msgstr ""
 
 #. kind: report
 #: sync/engine.py:287
-msgid "Synced %d item(s)"
-msgstr ""
+msgid "Synced %d items"
+msgstr "已同步 %d 项"
+
+msgid "Synced 1 item"
+msgstr "已同步 1 项"
 
 #. kind: report
 #: sync/engine.py:289
@@ -212,13 +215,16 @@ msgstr ""
 
 #. kind: label
 #: ui/helpers.py:52
-msgid "This PMM has %d accessory(ies)"
-msgstr ""
+msgid "Detected 1 accessory"
+msgstr "检测到 1 个附件"
+
+msgid "Detected %d accessories"
+msgstr "检测到 %d 个附件"
 
 #. kind: label
 #: ui/helpers.py:55
-msgid "Install NineSync: FX to import them and their MME effects."
-msgstr ""
+msgid "Install NineSync FX to import accessories and effects."
+msgstr "安装 NineSync FX 以导入附件和特效。"
 
 #. kind: label
 #: ui/helpers.py:57
@@ -259,8 +265,8 @@ msgstr ""
 #. kind: label
 #: ui/operators.py:144
 msgctxt "Operator"
-msgid "One-Click Setup"
-msgstr ""
+msgid "Import Project"
+msgstr "导入项目"
 
 #. kind: tooltip
 #: ui/operators.py:145
@@ -316,8 +322,8 @@ msgstr ""
 
 #. kind: report
 #: ui/operators.py:268
-msgid "Found %d model(s), %d accessory(ies)"
-msgstr ""
+msgid "Models found: %d, accessories found: %d"
+msgstr "检测到 %d 个模型和 %d 个附件"
 
 #. kind: label
 #: ui/operators.py:276
@@ -402,8 +408,8 @@ msgstr ""
 
 #. kind: report
 #: ui/operators.py:352
-msgid "Removed %d clip(s), %d UV key(s), %d rig(s), %d accessory(ies), %d audio strip(s); reset %d channel(s)"
-msgstr ""
+msgid "Removed clips: %d, UV keys: %d, rigs: %d, accessories: %d, audio strips: %d. Channels reset: %d"
+msgstr "已移除 %d 个片段、%d 个 UV 关键帧、%d 个绑定、%d 个附件和 %d 个音频条。已重置 %d 个通道。"
 
 #. kind: label
 #: ui/operators.py:368
@@ -622,8 +628,8 @@ msgstr ""
 
 #. kind: label
 #: ui/panels/main.py:68
-msgid "Scale is %.3f, not %.1f"
-msgstr ""
+msgid "Import scale is %g, not %.1f"
+msgstr "导入缩放比例为 %g，而非 %.1f"
 
 #. kind: label
 #: ui/panels/main.py:76
@@ -632,8 +638,8 @@ msgstr ""
 
 #. kind: label
 #: ui/panels/main.py:78
-msgid "Import at Scale 1.0 From Now On"
-msgstr ""
+msgid "Use Scale 1.0 for Future Imports"
+msgstr "今后导入时使用 1.0 缩放比例"
 
 #. kind: label
 #: ui/panels/main.py:82
@@ -762,8 +768,8 @@ msgstr ""
 
 #. kind: label
 #: ui/panels/preview.py:117
-msgid "No PMX model changed since the last sync"
-msgstr ""
+msgid "PMM unchanged since last sync"
+msgstr "自上次同步以来 PMM 未发生变化"
 
 #. kind: label
 #: ui/panels/preview.py:127

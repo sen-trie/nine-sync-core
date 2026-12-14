@@ -273,7 +273,7 @@ def sync_steps(scene, run):
         run.imported += import_scene_elements(scene, project, settings, plan)
     if project.accessories and not hooks.fx_installed():
         log.info(
-            "PMM has %d accessory(ies); install NineSync: FX to import them",
+            "Accessories detected: %d. Install NineSync FX to import accessories and effects.",
             len(project.accessories),
         )
     yield from run.tick(0.88, iface_("Running add-on hooks"))
@@ -310,7 +310,7 @@ def sync(scene, force=False, force_keys=()):
 
 
 def status_line(run):
-    parts = [rpt_("Synced %d item(s)") % run.imported]
+    parts = [rpt_("Synced 1 item") if run.imported == 1 else rpt_("Synced %d items") % run.imported]
     if run.skipped:
         parts.append(rpt_("%d unchanged") % run.skipped)
     if run.blocked:

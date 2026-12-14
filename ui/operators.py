@@ -142,7 +142,7 @@ def setup_scale(settings):
 
 class NINESYNC_OT_one_click_setup(Operator):
     bl_idname = "ninesync.one_click_setup"
-    bl_label = "One-Click Setup"
+    bl_label = "Import Project"
     bl_description = "Read the PMM, import every model it uses that is not in the scene yet with mmd_tools, link them and sync. Imports at scale 1.0 while Sync Camera is on, so the camera matches MMD; otherwise at the import scale. Accessories and effects follow when NineSync: FX is installed"
     bl_options = {"REGISTER", "UNDO"}
 
@@ -266,7 +266,7 @@ class MMDBRIDGE_OT_scan(Operator):
         settings.audio_note = describe_audio(project, settings)
         self.report(
             {"INFO"},
-            rpt_("Found %d model(s), %d accessory(ies)")
+            rpt_("Models found: %d, accessories found: %d")
             % (len(project.models), len(project.accessories)),
         )
         return {"FINISHED"}
@@ -350,7 +350,7 @@ class MMDBRIDGE_OT_clean(Operator):
         clear_analysis()
         self.report(
             {"INFO"},
-            rpt_("Removed %d clip(s), %d UV key(s), %d rig(s), %d accessory(ies), %d audio strip(s); reset %d channel(s)")
+            rpt_("Removed clips: %d, UV keys: %d, rigs: %d, accessories: %d, audio strips: %d. Channels reset: %d")
             % (
                 counts["clips"],
                 counts["uv_keys"],

@@ -77,6 +77,7 @@ from .visibility import visibility_action_name
 CREATE = n_("Create")
 UPDATE = n_("Update")
 SKIP = n_("Skip (Unchanged)")
+UNCHANGED_REASON = n_("PMM unchanged since last sync")
 BLOCKED = n_("Blocked")
 PART_LABELS = {
     "motion": n_("Motion"),
@@ -517,10 +518,10 @@ def decide(
         plan.reason = "Import settings or rig changed"
     elif state == "edited":
         plan.operation = SKIP
-        plan.reason = "PMM unchanged; your edits to '%s' are kept" % detail
+        plan.reason = "Your edits to '%s' are kept" % detail
     else:
         plan.operation = SKIP
-        plan.reason = "PMM unchanged since last sync"
+        plan.reason = UNCHANGED_REASON
 
 
 # Track names that differ from the last sync, or None for a record from before tracks

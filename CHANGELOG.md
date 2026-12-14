@@ -2,6 +2,7 @@
 
 ## 0.10.1
 
+- Simplified the NineSync sidebar by showing sync controls only after import.
 - Fixed accessory sync for PMM files with garbled names in the accessory name table.
 
 ## 0.10.0

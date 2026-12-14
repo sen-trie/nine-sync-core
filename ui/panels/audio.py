@@ -1,9 +1,10 @@
 from bpy.types import Panel
 
 from ...common.constants import NINESYNC_CATEGORY
+from ..helpers import ProjectPanel
 
 
-class MMDBRIDGE_PT_audio(Panel):
+class MMDBRIDGE_PT_audio(ProjectPanel, Panel):
     bl_label = "Audio"
     bl_idname = "NINESYNC_PT_audio"
     bl_space_type = "VIEW_3D"
