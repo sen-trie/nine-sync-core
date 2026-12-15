@@ -24,6 +24,7 @@ from .outside_parent import live_bindings
 from .plan import BLOCKED, PART_LABELS, build_plan, vmd_bone_table
 from .hook_phase import hook_steps
 from .progress import SyncProgress, note_progress
+from .projects import capture_fx, restore_fx
 from .retime import retime_factor, retime_project
 from .scale import current_scale
 from .scene_elements import import_scene_elements
@@ -45,7 +46,8 @@ class SyncCancelled(Exception):
 
 # Options and tallies of one sync. Generator steps report through here.
 class SyncRun:
-    def __init__(self, force=False, force_keys=()):
+    def __init__(self, force=False, force_keys=(), *, one_time=False):
+        self.one_time = one_time
         self.force = force
         self.force_keys = tuple(force_keys)
         self.cancelled = False
@@ -60,6 +62,10 @@ class SyncRun:
         self.hook_warnings = []
         self.stage = 0  # Standalone sync has no project import stages.
         self.setup_changed = False
+
+    def settings_for(self, scene):
+        # Keep the real scene as the owner so rig lookup stays scene-local.
+        return scene.ninesync_import if self.one_time else scene.mmd_bridge
 
     # Hands control back to the caller, then honours a cancel made meanwhile.
     def tick(self, fraction, text):
@@ -198,7 +204,7 @@ def apply_entry(run, entry, row, model, settings, bone_maps=None):
 # where the caller may redraw or cancel. Order matters: models, camera and light, FX
 # hooks (accessories), then audio.
 def sync_steps(scene, run, *, path=None, prepare=None):
-    settings = scene.mmd_bridge
+    settings = run.settings_for(scene)
     path = path or bpy.path.abspath(settings.filepath)
     if prepare:
         run.stage = 1
@@ -248,7 +254,8 @@ def sync_steps(scene, run, *, path=None, prepare=None):
     yield from run.tick(0.08, iface_("Checking for changes"))
     bone_maps = {}
     with phase("plan"):
-        plan = build_plan(scene, project, run.force, run.force_keys, check_edits=False, bone_maps=bone_maps)
+        plan = build_plan(scene, project, run.force, run.force_keys, check_edits=False, bone_maps=bone_maps,
+                          settings=settings)
     grant_arms = set()
     for entry in plan.items:
         if entry.repair_grants and {"motion", "rotation_grants"}.intersection(entry.run_parts):
@@ -336,9 +343,12 @@ def status_line(run):
 # One sync, advanced a step at a time, so a modal operator and a plain call share every
 # outcome path. Any failure becomes a status message instead of an exception.
 class SyncDriver:
-    def __init__(self, scene, force=False, force_keys=(), *, path=None, prepare=None):
+    def __init__(self, scene, force=False, force_keys=(), *, path=None, prepare=None, one_time=False):
         self.scene = scene
-        self.run = SyncRun(force, force_keys)
+        self.run = SyncRun(force, force_keys, one_time=one_time)
+        if one_time:
+            scene.property_unset("ninesync_import")
+            self.previous_fx = capture_fx(scene)
         self.steps = sync_steps(scene, self.run, path=path, prepare=prepare)
         self.progress = SyncProgress()
         self.ok = False
@@ -350,7 +360,7 @@ class SyncDriver:
 
     # Advances one step. False once the sync is over, however it ended.
     def step(self):
-        settings = self.scene.mmd_bridge
+        settings = self.run.settings_for(self.scene)
         try:
             fraction, text = next(self.steps)
         except StopIteration:
@@ -400,6 +410,9 @@ class SyncDriver:
             return
         self.closed = True
         self.steps.close()
+        if self.run.one_time and self.outcome != "abandoned":
+            self.scene.property_unset("ninesync_import")
+            restore_fx(self.scene, self.previous_fx)
         if self.outcome == "ok":
             self.progress.update(1.0, "Done")
         self.progress.end()

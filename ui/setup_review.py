@@ -11,6 +11,7 @@ from ..common.constants import PMM_FPS
 from ..common.scene_utils import find_armature, model_key
 from ..sync.audio import find_audio_file
 from ..sync.model_import import model_frames
+from ..sync.projects import path_key, profile_for
 from ..sync.rigify import is_mmd_focused_rig, is_rigify_armature
 from ..sync.setup import find_model_file
 from ..sync.targets import match_roots, target_usable
@@ -267,25 +268,29 @@ def draw_warnings(layout, op, item, duplicate):
 
 def populate(op, scene, project, path):
     op.summary = project_summary(project)
-    settings = scene.mmd_bridge
+    settings = profile_for(scene, path)
+    existing = path_key(settings.filepath) == path_key(path)
     copy_options(settings, op)
-    lookup = SimpleNamespace(filepath=path, audio_path=settings.audio_path)
+    lookup = SimpleNamespace(filepath=path, audio_path=settings.audio_path if existing else "")
     op.has_camera = bool(project.camera_keys and not project.scene_error)
     op.has_light = bool(project.light_keys and not project.scene_error)
-    audio_path = settings.audio_path or (project.audio_path if project.audio_enabled else "")
+    audio_path = lookup.audio_path or (project.audio_path if project.audio_enabled else "")
     op.has_audio = bool(audio_path and find_audio_file(project, lookup))
     op.notes = "\n".join(project_notes(project, audio_path, op.has_audio))
     op.sync_camera = op.has_camera and settings.sync_camera
     op.sync_light = op.has_light and settings.sync_light
-    op.sync_audio = op.has_audio
+    op.sync_audio = op.has_audio and (not existing or settings.sync_audio)
     rigs = set()
     for root in scene.objects:
         kind = rig_kind(root, scene)
         if kind:
             rigs.add(root)
             add_item(op.rigs, root.name, root.name, kind)
-    links = {t.key: t.target for t in settings.targets if t.target in rigs}
+    links = {t.key: t.target for t in settings.targets if t.target in rigs} if existing else {}
+    excluded = {t.key for t in settings.targets if not t.enabled} if existing else set()
     reserved = {links[key] for model in project.models if (key := model_key(model)) in links}
+    if not existing:
+        reserved.update(t.target for t in scene.mmd_bridge.targets)
     models = []
     for model in project.models:
         key = model_key(model)
@@ -304,6 +309,8 @@ def populate(op, scene, project, path):
         if linked:
             item.rig_name = linked.name
             item.source = "RIG"
+        if key in excluded:
+            item.selected = False
     provider = fx_provider()
     if not provider:
         op.fx_notice = FX_LEGACY if hooks.fx_installed() else FX_MISSING
@@ -340,6 +347,10 @@ def review_token(stamp, provider):
 class SetupChoices(ImportOptions):
     show_path: BoolProperty(name="Show Project Path", description="Show the full project path", options={"SKIP_SAVE"})
     advanced: BoolProperty(name="Advanced Options", options={"SKIP_SAVE"})
+    link_syncer: BoolProperty(
+        name="Link to Syncer", default=True, options={"SKIP_SAVE"},
+        description="Keep this project and its model assignments for future syncs. Turn off to import once and keep the current Syncer link",
+    )
     notes: StringProperty(options={"HIDDEN", "SKIP_SAVE"})
     show_warnings: BoolProperty(name="Project Warnings", options={"SKIP_SAVE"})
     warning_page: IntProperty(name="Page", min=1, default=1, options={"SKIP_SAVE"})
@@ -444,7 +455,11 @@ class SetupChoices(ImportOptions):
             summary.prop(self, "show_warnings", text=f"Project Warnings ({len(warnings)})",
                          icon="TRIA_DOWN" if self.show_warnings else "TRIA_RIGHT", emboss=False)
         if self.advanced:
-            columns = layout.box().row()
+            box = layout.box()
+            box.prop(self, "link_syncer")
+            if not self.link_syncer:
+                box.label(text="Import once. Selected rigs and scene animation may change.", icon="INFO")
+            columns = box.row()
             draw_options(columns.column(align=True), self, context.scene, columns.column(align=True))
         if warnings and self.show_warnings:
             box = layout.box().column(align=True)
@@ -472,6 +487,7 @@ class SetupChoices(ImportOptions):
         confirm = primary.template_popup_confirm(self.bl_idname, text="Import Project", cancel_text="")
         confirm.filepath = self.filepath
         confirm.reviewed = self.reviewed
+        confirm.link_syncer = self.link_syncer
         confirm.sync_camera = self.sync_camera
         confirm.sync_light = self.sync_light
         confirm.sync_audio = self.sync_audio

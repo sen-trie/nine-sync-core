@@ -54,11 +54,15 @@ def draw_dependency_notices(layout):
 def draw_fx_notice(layout, settings):
     if settings.pmm_accessory_count <= 0 or hooks.fx_installed():
         return
+    layout.separator(factor=1.5)
     box = layout.box()
     count = settings.pmm_accessory_count
     text = iface_("Detected 1 accessory") if count == 1 else iface_("Detected %d accessories") % count
-    box.label(text=text, icon="INFO")
-    draw_wrapped(box, iface_("Install NineSync FX to import accessories and effects."))
+    notice = box.column(align=True)
+    heading = notice.row(align=True)
+    heading.scale_y = 1.15
+    heading.label(text=text, icon="INFO")
+    draw_wrapped(notice, iface_("Install NineSync FX to import accessories and effects."))
     if FX_URL:
         box.operator("wm.url_open", text="Get NineSync: FX", icon="URL").url = FX_URL
 

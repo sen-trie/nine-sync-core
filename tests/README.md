@@ -15,9 +15,8 @@ Run from the repo root. Automated checks use generated inputs and the checked-in
 | `t_animation.py`               | Blender or `bpy`                                       | slotted actions, user-key snapshots, light keys, NLA cleanup, UV morph helpers, grant batching, importer recovery and undo |
 | `t_sync_plan.py`               | Blender or `bpy`                                       | fingerprints, summaries, the plan decision table, records, preview errors, progress and driver exit paths, timings, parse reuse, digest and sampling parity, legacy records |
 | `t_selective_sync.py`          | Blender or `bpy`                                       | display-track parsing, camera and light planned and imported independently (with stand-in importers), model visibility keys, NLA ownership and removal                                                          |
-| `t_leg_ik.py`                  | `bpy`                                                  | signed interpolation bytes, free slerp, leg IK solve with model limits, append bones, bone-morph baking                                                                                                         |
-| `t_review_fixes.py`            | Blender or `bpy`                                       | names cut as MMD cuts them, identical fast hashing and morph sampling, IK switch keys, carried bone names, additive accessories, import-format records, parse reuse, UV morph helpers, the undo step            |
-| `t_export_fixes.py`            | Blender or `bpy`                                       | baked tracks retimed with cuts held, export merging NLA clips with the active action, initial keys, IDs put back, hidden bones holding one pose, morph un-bake thinning |
+| `t_leg_ik.py`                  | `bpy`                                                  | signed interpolation bytes, free slerp, leg IK solve with model limits, append bones, bone-morph baking, IK switches, VMD name collisions, Rigify remapping and switches |
+| `t_export_fixes.py`            | Blender or `bpy`                                       | baked tracks retimed with cuts held, export merging NLA clips with the active action, initial keys, IDs put back, hidden bones holding one pose, morph un-bake thinning, scene-local model selection, name truncation, accessory flags and play ranges |
 | `t_outside_parent.py`          | Blender or `bpy`                                       | outside-parent transitions on synthetic rigs |
 | `t_project_readers.py`         | Blender or `bpy`                                       | generated Studio, nanoem and MikuMikuStudio projects and archive paths |
 | `manual/check_install.py`      | Blender                                                | extension zip: install, enable, restart, preferences id, uninstall                                                                                                                                              |
@@ -40,7 +39,6 @@ blender --background --factory-startup --python tests/t_outside_parent.py
 blender --background --factory-startup --python tests/t_integration_contract.py
 blender --background --factory-startup --python tests/t_sync_plan.py
 blender --background --factory-startup --python tests/t_selective_sync.py
-blender --background --factory-startup --python tests/t_review_fixes.py
 blender --background --factory-startup --python tests/t_project_readers.py
 blender --background --factory-startup --python tests/t_export_fixes.py
 ```

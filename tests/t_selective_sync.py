@@ -284,6 +284,30 @@ plan = plan_mod.build_plan(scene, scene_project())
 checks.check("another PMM is not trusted", plan.scene["light"].runs and plan.scene["light"].reason == "PMM file changed", plan.scene["light"].reason)
 settings.filepath = other
 
+# Different readers can write the same named camera actions. A profile's own
+# unchanged fingerprint cannot tell us which project is on the camera now.
+profiles = importlib.import_module("ninesync.sync.projects")
+short = scene_project(camera=[camera_key(0), camera_key(20)])
+sync_scene(short, force=True)
+original_light = rigs["light"][0].animation_data.action
+studio_path = os.path.join(os.path.dirname(kagamine), "other.mmdxproj")
+profiles.activate(scene, studio_path)
+settings.sync_light = False
+long = scene_project(camera=[camera_key(0), camera_key(90)])
+long.producer = "MMDX12 Studio"
+sync_scene(long)
+cam = rigs["camera"][0]
+cam.keyframe_insert("location", frame=200)
+profiles.activate(scene, other)
+plan, done = sync_scene(short)
+frames = {int(k.co[0]) for k in animation.find_fcurve(cam, "location", 0).keyframe_points}
+checks.check("returning to PMM restores only the camera replaced by Studio",
+             imports == ["camera"] and rigs["light"][0].animation_data.action == original_light)
+checks.check("previous project's trailing key removed, artist key retained",
+             20 in frames and 90 not in frames and 200 in frames, frames)
+checks.check("repeat sync skips restored channels", sync_scene(short)[1] == 0)
+profiles.unlink(scene, 0)
+
 
 # Visibility on a plain rig.
 def make_target(name):

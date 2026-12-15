@@ -60,7 +60,7 @@ def log_first_keys(project, plan):
 # Rebuilds one element. Like models, it saves the user's keys outside the PMM span
 # first and restores them afterwards. Only this element's IDs are reset, and only its
 # own unused actions are purged, so the other element's animation is never touched.
-def rebuild_element(scene, project, settings, kind, previous_span=None):
+def rebuild_element(scene, project, settings, kind, previous_span=None, previous_source_range=None):
     ensure_rig, attribute, base, importer = ELEMENTS[kind]
     root, child = ensure_rig(scene, settings)
     owners = collect_owners([root, child])
@@ -72,7 +72,7 @@ def rebuild_element(scene, project, settings, kind, previous_span=None):
     low, high = frame_span(k.frame for k in getattr(project, attribute))
     if previous_span is not None:
         low, high = min(low, previous_span[0]), max(high, previous_span[1])
-    kept = snapshot_outside(owners, low, high)
+    kept = snapshot_outside(owners, low, high, exclude_span=previous_source_range)
     log.info("%s: keeping keys outside the PMM span on %d curve(s)", kind, len(kept))
     keep = (CAMERA_FOCUS_TRACK, CAMERA_APERTURE_TRACK) if kind == "camera" else ()
     clear_bridge_nla(owners, keep=keep)
@@ -137,10 +137,9 @@ def import_scene_elements(scene, project, settings, plan):
                 import_studio_camera(scene, settings, part)
             else:
                 previous_span = part.before[1] if part.before else None
-                if previous_span and previous_span[0] < 0:
-                    rebuild_element(scene, project, settings, kind, previous_span)
-                else:
-                    rebuild_element(scene, project, settings, kind)
+                rebuild_element(scene, project, settings, kind,
+                                previous_span if previous_span and previous_span[0] < 0 else None,
+                                part.previous_source_range)
         except Exception as error:
             log.error("%s failed: %s\n%s", kind, error, traceback.format_exc())
             forget_scene_part(settings, kind)

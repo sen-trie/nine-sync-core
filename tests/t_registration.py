@@ -23,11 +23,13 @@ checks = Checks()
 def clean_state(label):
     reg = hooks.registry()
     left = {k: list(reg[k]) for k in hooks.KINDS if reg[k]}
-    pointers = hasattr(bpy.types.Scene, "mmd_bridge") or hasattr(bpy.types.Scene, "ninesync_fx")
+    pointers = any(hasattr(bpy.types.Scene, name) for name in (
+        "mmd_bridge", "ninesync_import", "ninesync_projects", "ninesync_output_sources", "ninesync_fx"))
     handlers = [h for h in bpy.app.handlers.load_post if "ninesync" in getattr(h, "__name__", "")]
     checks.check("%s: no hooks left" % label, not left, left or "")
     checks.check("%s: core cleared" % label, reg["core"] is None)
     checks.check("%s: scene pointers gone" % label, not pointers)
+    checks.check("%s: unlink preview gone" % label, not hasattr(bpy.types.WindowManager, "ninesync_unlink"))
     checks.check("%s: load handlers gone" % label, not handlers)
     checks.check("%s: panels gone" % label, not any(hasattr(bpy.types, p) for p in CORE_PANELS))
 

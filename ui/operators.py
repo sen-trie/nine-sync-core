@@ -19,6 +19,7 @@ from ..sync.engine import SyncDriver, sync_running
 from ..sync.mmd_tools_link import mmd_tools_available, mmd_tools_notice, mmd_tools_status
 from ..sync.project_export import create_pmm, refresh_export_items
 from ..sync.progress import preview_model
+from ..sync.projects import activate, path_key, profile_for
 from ..sync.rigs import ensure_camera_rig
 from ..sync.report import build_report
 from ..sync.root_motion import convert_root_motion
@@ -202,11 +203,19 @@ class NINESYNC_OT_one_click_setup(SetupChoices, DriverOperator, Operator):
 
         # The popup confirms with EXEC_DEFAULT on a new operator. Scripts
         # without a review and background jobs still finish in one call.
-        driver = SyncDriver(context.scene, path=path, prepare=self.prepare)
+        driver = SyncDriver(context.scene, path=path, prepare=self.prepare, one_time=not self.link_syncer)
         return self.drive(context, driver, bool(self.reviewed) and not bpy.app.background)
 
     def prepare(self, scene, project, path, run):
-        settings = scene.mmd_bridge
+        settings = run.settings_for(scene)
+        if run.one_time:
+            source = profile_for(scene, path)
+            copy_options(source, settings)
+            if path_key(source.filepath) == path_key(path):
+                settings.audio_path = source.audio_path
+            settings.sync_camera = source.sync_camera
+            settings.sync_light = source.sync_light
+            settings.sync_audio = source.sync_audio
         choices = None
         assignments = {}
         if self.reviewed:
@@ -224,6 +233,8 @@ class NINESYNC_OT_one_click_setup(SetupChoices, DriverOperator, Operator):
                     raise PmmError(rpt_("Select a different rig for each model."))
                 assignments[item.key] = root
         run.setup_changed = True
+        if not run.one_time:
+            activate(scene, path)
         if self.reviewed:
             if provider:
                 provider.apply_selection(scene, project, selected(self.accessories), selected(self.effects))

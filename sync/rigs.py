@@ -13,10 +13,21 @@ from .mmd_tools_link import mmd_module
 from .scale import current_scale
 
 
-# Deletes a camera or light rig with its children and any camera or light data left
-# unused.
-def remove_rig(root):
-    for child in list(root.children_recursive):
+# Only the synced object and its controller belong to the rig. Artists can
+# parent other scene objects to either one.
+def remove_rig(scene, root):
+    child = child_of_type(root, root.mmd_type)
+    rig = {root, child} if child else {root}
+    if any(obj.library or obj.override_library or obj.users_scene != (scene,) for obj in rig):
+        log.warning("keeping shared or linked rig '%s'", root.name)
+        return False
+    for parent in rig:
+        for obj in parent.children:
+            if obj not in rig:
+                world = obj.matrix_world.copy()
+                obj.parent = None
+                obj.matrix_world = world
+    if child:
         data = child.data
         kind = child.type
         bpy.data.objects.remove(child, do_unlink=True)
@@ -26,6 +37,7 @@ def remove_rig(root):
             elif kind == "LIGHT":
                 bpy.data.lights.remove(data)
     bpy.data.objects.remove(root, do_unlink=True)
+    return True
 
 
 # Rigs are built for a scale, which is stored on the root; a different current scale
@@ -69,7 +81,8 @@ def ensure_camera_rig(scene, settings, rebuild=True):
             root.name,
             scale,
         )
-        remove_rig(root)
+        if not remove_rig(scene, root):
+            raise RuntimeError("Cannot rebuild a shared camera rig")
         root = None
     if root is None:
         root, _camera = create_camera_rig(collection, "MMD_Camera_cam", "MMD_Camera", scale)
@@ -98,7 +111,8 @@ def ensure_light_rig(scene, settings):
             root.name,
             scale,
         )
-        remove_rig(root)
+        if not remove_rig(scene, root):
+            raise RuntimeError("Cannot rebuild a shared light rig")
         root = None
     if root is None:
         light_object = bpy.data.objects.new(

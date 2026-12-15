@@ -1,11 +1,12 @@
 import importlib
 import math
 import os
+import struct
 import sys
 import types
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from support import Checks, load, stage
+from support import REPO, Checks, load, stage
 
 import bpy
 import numpy as np
@@ -536,5 +537,394 @@ del bpy.types.PoseBone.mmd_bone
 bpy.utils.unregister_class(TestMMDBone)
 
 del bpy.types.Action.fcurves
+
+motion = importlib.import_module("ninesync.sync.motion")
+plan_mod = importlib.import_module("ninesync.sync.plan")
+
+ik = importlib.import_module("ninesync.sync.ik")
+retime = importlib.import_module("ninesync.sync.retime")
+
+template = open(os.path.join(REPO, "assets", "kagamine.pmm"), "rb").read()
+base = pmm.parse_pmm(template)
+
+
+def bone_key(frame, x=0.0):
+    return pmm.BoneKey(frame, (x, 0.0, 0.0), (0.0, 0.0, 0.0, 1.0), bytes(range(16)))
+
+# IK switches read from the display track.
+def display_record(frame, previous, next_index, visible, iks, index=None):
+    head = struct.pack("<i", index) if index is not None else b""
+    return head + struct.pack("<iiiB", frame, previous, next_index, visible) + bytes(iks) + b"\x00"
+
+
+data = (
+    display_record(0, 0, 2, 1, (1, 1))
+    + struct.pack("<i", 2)
+    + display_record(20, 2, 0, 1, (1, 1), index=1)
+    + display_record(10, 0, 1, 1, (0, 1), index=2)
+)
+shown, ik_keys, _outside = pmm.read_display_chain(pmm.Reader(data), 2, 0)
+checks.check("IK states follow the chain", [(k.frame, k.states) for k in ik_keys] == [(0, (1, 1)), (10, (0, 1)), (20, (1, 1))], ik_keys)
+ik_model = pmm.PmmModel()
+ik_model.bone_names = ["leg", "左足ＩＫ", "右足ＩＫ"]
+ik_model.constraints = [1, 2]
+ik_model.ik_keys = ik_keys
+checks.check("only switched IKs are listed", motion.ik_switches(ik_model) == {0: [(0, 1), (10, 0), (20, 1)]})
+checks.check("IK switches change the fingerprint", motion.ik_fingerprint(ik_model) != "")
+ik_model.ik_keys = [pmm.IkKey(0, (1, 1)), pmm.IkKey(10, (1, 1))]
+checks.check("all-on IK adds nothing", motion.ik_fingerprint(ik_model) == "" and motion.ik_switches(ik_model) == {})
+checks.check("kagamine has no IK switches", motion.ik_switches(base.models[0]) == {})
+ik_model.ik_keys = ik_keys
+retimed = types.SimpleNamespace(models=[ik_model], camera_keys=[], light_keys=[], accessories=[], play_range=pmm.PlayRange(30, 300, True, True, False))
+for name in ("bones", "morphs", "visibility"):
+    setattr(ik_model, name, [])
+retime.retime_project(retimed, 0.8)
+checks.check("IK keys retimed", [k.frame for k in ik_model.ik_keys] == [0, 8, 16], ik_model.ik_keys)
+checks.check("play range retimed", retimed.play_range[:2] == (24, 240), retimed.play_range)
+
+# IK and the chain's rotation limit keyed CONSTANT on the active action.
+scene = bpy.context.scene
+arm_data = bpy.data.armatures.new("ik_arm")
+arm = bpy.data.objects.new("ik_arm", arm_data)
+scene.collection.objects.link(arm)
+bpy.context.view_layer.objects.active = arm
+bpy.ops.object.mode_set(mode="EDIT")
+for name, head, tail, parent in (("thigh", (0, 0, 2), (0, 0, 1), None), ("knee", (0, 0, 1), (0, 0, 0), "thigh"), ("左足ＩＫ", (0, 0, 0), (0, 1, 0), None)):
+    bone = arm_data.edit_bones.new(name)
+    bone.head, bone.tail = head, tail
+    if parent:
+        bone.parent = arm_data.edit_bones[parent]
+bpy.ops.object.mode_set(mode="OBJECT")
+solver = arm.pose.bones["knee"].constraints.new("IK")
+solver.target, solver.subtarget, solver.chain_count = arm, "左足ＩＫ", 2
+limit = arm.pose.bones["thigh"].constraints.new("LIMIT_ROTATION")
+arm.animation_data_create().action = bpy.data.actions.new("MMDBridge_test_motion")
+switched = ik.ik_switch_table(arm).get("左足ＩＫ", [])
+checks.check("IK switch reaches IK and chain limits", switched == [solver, limit], switched)
+table = plan_mod.vmd_bone_table(arm)
+checks.check("IK chain links include the knee and thigh regardless of the switch value",
+             ik.driven_ik_links(arm, {"左足ＩＫ"}) == {arm.pose.bones["knee"], arm.pose.bones["thigh"]})
+checks.check("IK link lookup leaves unrelated chains out", not ik.driven_ik_links(arm, {"右足ＩＫ"}))
+keyed = ik.apply_ik_keys(arm, ik_model, table)
+checks.check("IK keys applied to both constraints", keyed == 2, keyed)
+for frame, expected in ((0, 1.0), (7, 1.0), (8, 0.0), (15, 0.0), (16, 1.0)):
+    scene.frame_set(frame)
+    if (solver.influence, limit.influence) != (expected, expected):
+        checks.check("IK influence switches on key frames", False, (frame, solver.influence, limit.influence))
+        break
+else:
+    checks.check("IK influence switches on key frames", True)
+ik_model.ik_keys = [pmm.IkKey(0, (1, 1))]
+arm.animation_data.action = bpy.data.actions.new("MMDBridge_test_motion2")
+solver.influence = 0.0
+ik.apply_ik_keys(arm, ik_model, table)
+checks.check("IK back on when the PMM no longer switches it", solver.influence == 1.0 and limit.influence == 1.0)
+solver.influence = limit.influence = 0.0
+checks.check("Clean restores IK influence", ik.restore_ik_influence(arm) == 2 and solver.influence == 1.0)
+
+# Names a VMD cannot hold whole reach their bone when no other bone shares them.
+bpy.context.view_layer.objects.active = arm
+bpy.ops.object.mode_set(mode="EDIT")
+for name in ("右腕捩じりボーン補助親", "左腕捩じりボーン補助一", "左腕捩じりボーン補助二"):
+    bone = arm_data.edit_bones.new(name)
+    bone.head, bone.tail = (0, 0, 0), (0, 0.5, 0)
+bpy.ops.object.mode_set(mode="OBJECT")
+table = plan_mod.vmd_bone_table(arm)
+unique = motion.vmd_bone_name("右腕捩じりボーン補助親")
+shared = motion.vmd_bone_name("左腕捩じりボーン補助一")
+checks.check("unique carried name maps to its bone", table.get(unique) == arm.pose.bones["右腕捩じりボーン補助親"], unique)
+checks.check("shared carried name stays unmapped", shared not in table, shared)
+named_table, ambiguous_names = plan_mod.named_motion_table(arm)
+checks.check("name-addressed motion reports a collision after VMD name truncation",
+             named_table.get(unique) is not None and shared not in named_table and shared in ambiguous_names)
+long_model = pmm.PmmModel()
+long_model.bone_names = ["右腕捩じりボーン補助親", "左腕捩じりボーン補助一"]
+long_model.bones = [[bone_key(0), bone_key(5, 1.0)], [bone_key(0), bone_key(5, 1.0)]]
+report = plan_mod.map_bones(long_model, table, {})
+checks.check("plan reports the shared name as cut", report.matched == 1 and report.cut == ["左腕捩じりボーン補助一"], (report.matched, report.cut))
+checks.check("a literal VMD name ending in a tilde and digits cannot claim another track",
+             plan_mod.map_bones(long_model, {"helper~0": table[unique]}, {}).matched == 0)
+
+# NEO rigs (会話仕様プラグインNEO) repeat bone names on separate chains; mmd_tools keeps
+# name_j unique as "左腕親1.001" while the PMM keys both bones as "左腕親1" by index.
+# mmd_tools is not loaded here, so a stand-in mmd_bone carries name_j and bone_id.
+if not hasattr(bpy.types.PoseBone, "mmd_bone"):
+    class StandInMmdBone(bpy.types.PropertyGroup):
+        name_j: bpy.props.StringProperty()
+        bone_id: bpy.props.IntProperty(default=-1)
+
+    bpy.utils.register_class(StandInMmdBone)
+    bpy.types.PoseBone.mmd_bone = bpy.props.PointerProperty(type=StandInMmdBone)
+neo_data = bpy.data.armatures.new("neo_arm")
+neo = bpy.data.objects.new("neo_arm", neo_data)
+scene.collection.objects.link(neo)
+bpy.context.view_layer.objects.active = neo
+bpy.ops.object.mode_set(mode="EDIT")
+neo_bones = (("左腕親1", "左腕親1"), ("左腕", "左腕"), ("左腕親1.001", "左腕親1.001"), ("Bone.R", "右腕"))
+for name, _name_j in neo_bones:
+    bone = neo_data.edit_bones.new(name)
+    bone.head, bone.tail = (0, 0, 0), (0, 0.5, 0)
+bpy.ops.object.mode_set(mode="OBJECT")
+for index, (name, name_j) in enumerate(neo_bones):
+    neo.pose.bones[name].mmd_bone.name_j = name_j
+    neo.pose.bones[name].mmd_bone.bone_id = index
+neo_table = plan_mod.vmd_bone_table(neo)
+neo_aliases = plan_mod.bone_aliases(neo)
+checks.check("shared names get index aliases", sorted(neo_aliases) == [0, 2], neo_aliases)
+neo_model = pmm.PmmModel()
+neo_model.name = "neo"
+neo_model.bone_names = ["左腕親1", "左腕", "左腕親1", "右腕"]
+neo_model.bones = [[bone_key(0), bone_key(5, 1.0)], [bone_key(0)], [bone_key(0)], [bone_key(0)]]
+reached = [motion.track_bone(neo_table, i, n) for i, n in enumerate(neo_model.bone_names)]
+checks.check(
+    "each shared-name track reaches its own bone",
+    reached == [neo.pose.bones[n] for n, _j in neo_bones],
+    [b.name if b else None for b in reached],
+)
+vmd_bones = pmm.read_vmd(pmm.build_vmd(neo_model, aliases=neo_aliases))[0]
+keyed = {pmm.decode_text(name.rstrip(b"\x00")): len(keys) for name, keys in vmd_bones.items()}
+checks.check(
+    "keyed bone keeps its keys apart from its namesake",
+    keyed.get(neo_aliases[0]) == 2 and keyed.get(neo_aliases[2]) == 1 and "左腕親1" not in keyed,
+    keyed,
+)
+checks.check("plan maps every NEO track", plan_mod.map_bones(neo_model, neo_table, neo_aliases).matched == 4)
+named_table, ambiguous_names = plan_mod.named_motion_table(neo)
+checks.check("name-addressed motion cannot choose between NEO namesakes",
+             "左腕親1" not in named_table and "左腕親1" in ambiguous_names and "左腕" in named_table)
+mapping_cache = {}
+first_mapping = plan_mod.bone_mapping(neo, cache=mapping_cache)
+checks.check("bone mapping is reused for an unchanged armature",
+             plan_mod.bone_mapping(neo, cache=mapping_cache) is first_mapping)
+renamed_bone = neo.pose.bones["左腕"]
+renamed_bone.name = "Renamed arm"
+checks.check("a Blender bone rename invalidates the run's mapping",
+             plan_mod.bone_mapping(neo, cache=mapping_cache) is not first_mapping)
+renamed_bone.name = "左腕"
+renamed_bone.mmd_bone.name_j = "腕の別名"
+changed_mapping = plan_mod.bone_mapping(neo, cache=mapping_cache)
+checks.check("a PMX name edit updates the reused mapping",
+             changed_mapping[0].get("腕の別名") == renamed_bone and "左腕" not in changed_mapping[0])
+renamed_bone.mmd_bone.name_j = "左腕"
+replacement = neo.copy()
+scene.collection.objects.link(replacement)
+replacement_mapping = plan_mod.bone_mapping(replacement, cache=mapping_cache)
+checks.check("a replacement target with shared armature data gets its own bones",
+             replacement_mapping[0].get("左腕") == replacement.pose.bones["左腕"]
+             and replacement_mapping[0].get("左腕") != renamed_bone)
+bpy.data.objects.remove(replacement, do_unlink=True)
+checks.check(
+    "only a rig with repeated names marks its motion hash",
+    plan_mod.repeats_bone_names(neo) and not plan_mod.repeats_bone_names(arm) and not plan_mod.repeats_bone_names(None),
+)
+
+# Rigify remap: the embedded table, and which armatures count as a converted rig.
+rigify_map = importlib.import_module("ninesync.common.rigify_map")
+rigify = importlib.import_module("ninesync.sync.rigify")
+rigify_switches = importlib.import_module("ninesync.sync.rigging.rigify_switches")
+reverse_cut = rigify_switches.LimbSwitches(
+    frozenset({"ARM_R"}), (10.0,), ((10.0, True),), ()
+)
+bake_times, holds = rigify.add_switch_samples([9, 10, 10.001, 11], reverse_cut)
+action = bpy.data.actions.new("Reverse switch bake")
+slot = rigify.write_bake(
+    arm, action,
+    {("upper_arm_fk.R", "location", 0): [float(t > 10) for t in bake_times]},
+    bake_times, (), holds,
+)
+curve, = rigify.iter_fcurves(action, slot)
+checks.check("reverse cut keys survive Blender's F-curve update",
+             len(curve.keyframe_points) == len(bake_times))
+checks.check("a reverse cut holds through the cut and switches immediately after",
+             [curve.evaluate(t) for t in (9.99, 10, 10.01)] == [0, 0, 1])
+bpy.data.actions.remove(action)
+
+for cut, reverse in ((10, True), (10.007, True), (10.995, True),
+                     (10.007, False), (11, False), (11.01, False)):
+    animation = rigify_switches.LimbSwitches(frozenset({"ARM_R"}), (cut,), ((cut, reverse),), ())
+    frames, holds = rigify.add_switch_samples([10, 10.5, 11], animation)
+    action = bpy.data.actions.new("Boundary switch bake")
+    switched = lambda t: float(t > cut if reverse else t >= cut)
+    slot = rigify.write_bake(
+        arm, action, {("upper_arm_fk.R", "location", 0): [switched(t) for t in frames]},
+        frames, (), holds,
+    )
+    curve, = rigify.iter_fcurves(action, slot)
+    probes = [10, 10.025, 10.5, 10.99, 11]
+    checks.check(f"switch at {cut}, reverse={reverse}, preserves both boundary poses",
+                 len(curve.keyframe_points) == len(frames)
+                 and all(abs(curve.evaluate(t) - switched(t)) < 1e-5 for t in probes))
+    if cut > 11:
+        checks.check("a cut outside the bake leaves interpolation alone", not holds and len(frames) == 3)
+    bpy.data.actions.remove(action)
+
+for gap, first_reverse, second_reverse, middle in (
+    (0.008, False, False, 0), (0.012, False, False, 1), (0.020, True, True, 1),
+    (0.026, False, True, 1), (0.026, True, False, 1),
+):
+    cuts = ((10.0, first_reverse), (10.0 + gap, second_reverse))
+    animation = rigify_switches.LimbSwitches(frozenset({"ARM_R"}), tuple(t for t, _ in cuts), cuts, ())
+    frames, holds = rigify.add_switch_samples([9.0, 10.015, 11.0], animation)
+    action = bpy.data.actions.new("Adjacent switch bake")
+
+    def step_value(frame):
+        return sum(frame > cut if reverse else frame >= cut for cut, reverse in cuts)
+
+    slot = rigify.write_bake(
+        arm, action, {("upper_arm_fk.R", "location", 0): [step_value(t) for t in frames]},
+        frames, (), holds,
+    )
+    curve, = rigify.iter_fcurves(action, slot)
+    probes = [9.99, 10.006, cuts[-1][0] + 0.004]
+    observed = [curve.evaluate(t) for t in probes]
+    checks.check(f"adjacent switch bake (gap {gap}, reverse {first_reverse}/{second_reverse})",
+                 len(curve.keyframe_points) == len(frames) and observed == [0, middle, 2]
+                 and 10.015 not in frames,
+                 (frames, holds, observed))
+    bpy.data.actions.remove(action)
+
+controls = [row[1] for row in rigify_map.CONTROLS]
+checks.check("rigify table drives each control once", len(controls) == len(set(controls)), len(controls))
+checks.check("a bone in both modes has one IK and one FK control", all(len({r[3] for r in rigify_map.CONTROLS if r[0] == n}) == len([r for r in rigify_map.CONTROLS if r[0] == n]) for n in {r[0] for r in rigify_map.CONTROLS}))
+checks.check("rigify table rows are complete", all(len(r) == 4 and r[1] and r[3] in ("ik", "fk", "any") for r in rigify_map.CONTROLS))
+checks.check("limb groups all have a switch bone", {r[2] for r in rigify_map.CONTROLS if r[2].startswith(("ARM", "LEG"))} <= set(rigify_map.LIMB_OWNERS))
+checks.check("leg IK control is an IK row, leg FK control an FK row", ("左足首", "foot_ik.L", "LEG_L", "ik") in rigify_map.CONTROLS and ("左足", "thigh_fk.L", "LEG_L", "fk") in rigify_map.CONTROLS)
+fake = bpy.data.objects.new("fake_rig", bpy.data.armatures.new("fake_rig"))
+bpy.context.scene.collection.objects.link(fake)
+bpy.context.view_layer.objects.active = fake
+bpy.ops.object.mode_set(mode="EDIT")
+fake.data.edit_bones.new("torso").tail = (0, 0, 1)
+switch_owner = rigify_map.LIMB_OWNERS["ARM_R"]
+fake.data.edit_bones.new(switch_owner).tail = (0, 0, 1)
+bpy.ops.object.mode_set(mode="OBJECT")
+checks.check("no rig_id is not a rigify rig", not rigify.is_rigify_armature(fake))
+fake.data["rig_id"] = "abc"
+checks.check("rig_id without the bind switch is not converted", not rigify.is_rigify_armature(fake))
+fake.pose.bones["torso"][rigify_map.BIND_PROPERTY] = 1.0
+checks.check("rig_id and the bind switch is a converted rig", rigify.is_rigify_armature(fake))
+checks.check("None is not a rig", not rigify.is_rigify_armature(None))
+checks.check("a converted rig without mapped names is not MMD focused", rigify.is_converted_rig(fake) and not rigify.is_mmd_focused_rig(fake))
+checks.check("kinds from names", [rigify.infer_kind(n) for n in ("foot_ik.L", "thigh_fk.R", "head")] == ["ik", "fk", "any"])
+checks.check("limbs from names", [rigify.infer_group(n) for n in ("foot_ik.L", "upper_arm_fk.R", "head")] == ["LEG_L", "ARM_R", "TORSO"])
+checks.check("no edits leaves a rig's hash unchanged", rigify.rigify_signature(None, None) is None)
+
+owner = fake.pose.bones[switch_owner]
+owner["IK_FK"] = 0.0
+static_ik = rigify_switches.limb_switches(fake).signature
+owner["IK_FK"] = 1.0
+checks.check("a static IK/FK edit invalidates the bake",
+             rigify_switches.limb_switches(fake).signature != static_ik)
+owner["IK_FK"] = 0.0
+owner["pole_vector"] = False
+pole_off = rigify_switches.limb_switches(fake).signature
+owner["pole_vector"] = True
+checks.check("static Rigify pole edit invalidates the bake",
+             rigify_switches.limb_switches(fake).signature != pole_off)
+artist_action = bpy.data.actions.new("Animated strip switches")
+artist_slot = artist_action.slots.new(id_type="OBJECT", name=fake.name)
+artist_bag = artist_action.layers.new("Switches").strips.new(type="KEYFRAME").channelbag(artist_slot, ensure=True)
+artist_curve = artist_bag.fcurves.new(owner.path_from_id() + '["IK_FK"]')
+for frame, value in ((0, 0), (5, 1), (20, 1)):
+    artist_curve.keyframe_points.insert(frame, value).interpolation = "CONSTANT"
+artist_curve.update()
+artist_strip = fake.animation_data_create().nla_tracks.new().strips.new("Switches", 100, artist_action)
+artist_strip.use_animated_time = True
+artist_strip.use_reverse = True  # Animated time overrides the affine reverse flag.
+scene = bpy.context.scene
+original_frame = (scene.frame_current, scene.frame_subframe)
+
+
+def evaluated_switch(frame):
+    whole = int(frame)
+    scene.frame_set(whole, subframe=frame - whole)
+    return fake.evaluated_get(bpy.context.evaluated_depsgraph_get()).pose.bones[switch_owner]["IK_FK"]
+
+
+for mode, values, expected_directions, expected_switches in (
+    ("forward", [(100, 0), (120, 16)], (False,), [0, 1]),
+    ("reverse", [(100, 16), (120, 0)], (True,), [1, 0]),
+    ("jump", [(100, 0), (113.25, 12), (120, 12)], (False,), [0, 1]),
+    ("held jump", [(100, 0), (113.25, 4), (120, 4)], (), []),
+    ("bezier", [(100, 0), (120, 0)], (False, True), [0, 1, 1, 0]),
+    ("cyclic", [(100, 0), (120, 44)], (False, False, False, False), [0, 1, 1, 0, 0, 1, 1, 0]),
+):
+    artist_strip.use_animated_time_cyclic = mode == "cyclic"
+    timing = next(curve for curve in artist_strip.fcurves if curve.data_path == "strip_time")
+    timing.keyframe_points.clear()
+    for frame, value in values:
+        artist_strip.strip_time = value
+        artist_strip.keyframe_insert("strip_time", frame=frame)
+    for key in timing.keyframe_points:
+        key.interpolation = {"jump": "CONSTANT", "held jump": "CONSTANT", "bezier": "BEZIER"}.get(mode, "LINEAR")
+        if mode == "bezier":
+            key.handle_left_type = key.handle_right_type = "FREE"
+    if mode == "bezier":
+        timing.keyframe_points[0].handle_right = (106, 16)
+        timing.keyframe_points[1].handle_left = (114, 16)
+    timing.update()
+    switches = rigify_switches.limb_switches(fake)
+    checks.check(f"animated strip {mode} finds each switch boundary",
+                 tuple(reverse for _, reverse in switches.steps) == expected_directions, switches.steps)
+    probes = [t + offset for t, _ in switches.steps for offset in (-0.005, 0.005)]
+    expected = [evaluated_switch(t) for t in probes]
+    checks.check(f"animated strip {mode} boundaries match Blender's evaluated switch",
+                 expected == expected_switches, expected)
+    frames, holds = rigify.add_switch_samples(list(range(100, 121)), switches)
+    baked = bpy.data.actions.new("Baked timed switches")
+    baked_slot = rigify.write_bake(fake, baked, {(switch_owner, "location", 0):
+                                      [evaluated_switch(t) for t in frames]}, frames, (), holds)
+    baked_curve, = rigify.iter_fcurves(baked, baked_slot)
+    observed = [baked_curve.evaluate(t) for t in probes]
+    checks.check(f"animated strip {mode} bakes both sides of each switch",
+                 observed == expected, (frames, holds, observed, expected))
+    checks.check(f"animated strip {mode} has the same plan signature after playback",
+                 rigify_switches.limb_switches(fake, sample_times=False).signature == switches.signature)
+    bpy.data.actions.remove(baked)
+
+cyclic_signature = switches.signature
+artist_strip.use_animated_time_cyclic = False
+checks.check("changing cyclic strip time invalidates the bake",
+             rigify_switches.limb_switches(fake).signature != cyclic_signature)
+before_pole_curve = rigify_switches.limb_switches(fake).signature
+pole_curve = artist_bag.fcurves.new(owner.path_from_id() + '["pole_vector"]')
+for time, value in ((0, 0), (8, 1)):
+    pole_curve.keyframe_points.insert(time, value).interpolation = "CONSTANT"
+pole_curve.update()
+pole_animation = rigify_switches.limb_switches(fake)
+owner["pole_vector"] = not owner["pole_vector"]
+checks.check("animated pole edits are fingerprinted independently of the displayed frame",
+             pole_animation.signature == rigify_switches.limb_switches(fake, sample_times=False).signature
+             and pole_animation.signature != before_pole_curve)
+fake.animation_data_clear()
+bpy.data.actions.remove(artist_action)
+scene.frame_set(original_frame[0], subframe=original_frame[1])
+
+for cut in (5.0, 5.375):
+    switch = rigify_switches.LimbSwitches(frozenset(), (), ((cut, False),), ())
+    frames, holds = rigify.add_switch_samples([3, 5, 7], switch)
+    checks.check(f"Rigify cut at {cut} samples both moving branches",
+                 {cut - 0.25, cut + 0.25}.issubset(frames) and (cut - rigify.SWITCH_HOLD_FRAMES) in holds)
+
+turn = rigify_switches.LimbSwitches(frozenset(), (44.999903, 45, 45.000097),
+                                   ((44.999903, False), (45.000097, True)), ())
+frames, holds = rigify.add_switch_samples([44, 45, 46], turn)
+action = bpy.data.actions.new("Cyclic turnaround pulse")
+slot = rigify.write_bake(arm, action, {("upper_arm_fk.R", "location", 0): [float(t == 45) for t in frames]},
+                         frames, (), holds)
+curve, = rigify.iter_fcurves(action, slot)
+checks.check("a turnaround retains its brief intermediate pose",
+             len(curve.keyframe_points) == len(frames)
+             and [curve.evaluate(t) for t in (44.9998, 45, 45.0002)] == [0, 1, 0])
+bpy.data.actions.remove(action)
+
+remap_model = pmm.PmmModel()
+remap_model.bones = [[
+    pmm.BoneKey(0.5, (1, 0, 0), (0, 0, 0, 1), bytes(64)),
+    pmm.BoneKey(3.25, (2, 0, 0), (0, 0, 0, 1), bytes(64)),
+    pmm.BoneKey(10.25, (3, 0, 0), (0, 0, 0, 1), bytes(64)),
+]]
+checks.check("Rigify sampling preserves fractional keys across dense and sparse gaps",
+             rigify.bake_frames(remap_model) == [0.5, 1.5, 2.5, 3.25, 5.25, 7.25, 9.25, 10.25])
+
 core.unregister()
 checks.finish()

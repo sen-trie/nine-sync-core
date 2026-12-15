@@ -10,8 +10,10 @@ from ...common.constants import (
 from ...sync.engine import sync_running
 from ...sync.mmd_tools_link import mmd_tools_available
 from ...sync.progress import progress_state
+from ...sync.projects import title
+from ...sync.rigs import studio_camera_rigs
 from ...sync.scale import current_scale, scale_warning_active
-from ...sync.setup import pmm_linked
+from ...sync.sync_state import find_scene_rig
 from ...sync.targets import item_state, item_status_text
 from ..helpers import (
     draw_dependency_notices,
@@ -78,16 +80,23 @@ class MMDBRIDGE_PT_main(Panel):
                 layout.label(text="Esc to cancel", icon="INFO")
                 return
         if settings.filepath:
-            layout.label(text="Source PMM:")
-            layout.prop(settings, "filepath", text="")
-        # Allow another import attempt if none of the project's models linked.
-        if not settings.filepath or (settings.targets and not pmm_linked(settings)):
+            projects = layout.row(align=True)
+            projects.enabled = not running
+            projects.operator("ninesync.switch_project", text=title(settings), icon="DOWNARROW_HLT", translate=False)
+            projects.operator("ninesync.one_click_setup", text="", icon="ADD")
+            projects.operator("ninesync.manage_projects", text="", icon="PREFERENCES")
+        else:
             setup = layout.row()
             setup.enabled = not running
             setup.scale_y = 1.5
             setup.operator("ninesync.one_click_setup", icon="IMPORT")
-        if not settings.filepath:
-            layout.operator("ninesync.copy_report", icon="COPYDOWN")
+            tools = layout.row(align=True)
+            if (find_scene_rig(context.scene, "camera") or find_scene_rig(context.scene, "light")
+                    or studio_camera_rigs(context.scene)):
+                clean = tools.operator("ninesync.clean", icon="TRASH")
+                clean.animation = clean.pose = clean.uv = clean.fx = clean.audio = False
+                clean.scene = True
+            tools.operator("ninesync.copy_report", icon="COPYDOWN")
             return
         row = layout.row(align=True)
         row.enabled = not running

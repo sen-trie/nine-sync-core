@@ -22,10 +22,11 @@ def match_roots(model, scene):
     # Its instances are linked explicitly by Setup or by the user's target row.
     if getattr(model, "source_id", ""):
         return []
+    reserved = {item.target for profile in getattr(scene, "ninesync_projects", ()) for item in profile.targets}
     roots = [
         o
         for o in scene.objects
-        if getattr(o, "mmd_type", "") == "ROOT" and target_usable(o, scene)
+        if getattr(o, "mmd_type", "") == "ROOT" and o not in reserved and target_usable(o, scene)
     ]
     tiers = (
         lambda o: model.name and o.mmd_root.name == model.name,

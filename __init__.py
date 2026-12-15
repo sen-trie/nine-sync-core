@@ -18,7 +18,7 @@ for _name in [n for n in _sys.modules if n.startswith(__name__ + ".")]:
     del _sys.modules[_name]
 
 import bpy
-from bpy.props import BoolProperty, CollectionProperty, IntProperty, PointerProperty
+from bpy.props import BoolProperty, CollectionProperty, IntProperty, PointerProperty, StringProperty
 
 from . import hooks
 from .common.constants import MIN_BLENDER, NINESYNC_NAME
@@ -31,6 +31,7 @@ from .sync.frames import clear_internal_frames
 from .sync.solve_cache import clear as clear_solve_cache
 from .sync.tempfiles import sweep_stale_temp
 from .ui import CLASSES
+from .ui.projects import NineSyncUnlinkPreview
 from .ui.panels.main import release_scale_icon
 from .ui.setup_review import draw_project_import, menu_import_project
 from .ui.preferences import (
@@ -112,8 +113,12 @@ def register():
             _install["classes"].append(cls)
             bpy.utils.register_class(cls)
         bpy.types.Scene.mmd_bridge = PointerProperty(type=MMDBridgeSettings)
+        bpy.types.Scene.ninesync_projects = CollectionProperty(type=MMDBridgeSettings)
+        bpy.types.Scene.ninesync_output_sources = StringProperty(options={"HIDDEN"})
+        bpy.types.Scene.ninesync_import = PointerProperty(type=MMDBridgeSettings, options={"SKIP_SAVE", "HIDDEN"})
         bpy.types.WindowManager.ninesync_rigify_free = CollectionProperty(type=MMDBridgeFreeBone)
         bpy.types.WindowManager.ninesync_rigify_target = IntProperty()
+        bpy.types.WindowManager.ninesync_unlink = PointerProperty(type=NineSyncUnlinkPreview, options={"SKIP_SAVE"})
         bpy.types.WindowManager.ninesync_rigify_controls = CollectionProperty(type=MMDBridgeControlName)
         bpy.types.WindowManager.ninesync_rigify_only_missing = BoolProperty(
             name="Only Missing", description="List only the bones the PMM moves that no Rigify control follows"
@@ -163,7 +168,14 @@ def teardown():
     _install["registered"] = False
     if hasattr(bpy.types.Scene, "mmd_bridge"):
         del bpy.types.Scene.mmd_bridge
+    if hasattr(bpy.types.Scene, "ninesync_import"):
+        del bpy.types.Scene.ninesync_import
+    if hasattr(bpy.types.Scene, "ninesync_projects"):
+        del bpy.types.Scene.ninesync_projects
+    if hasattr(bpy.types.Scene, "ninesync_output_sources"):
+        del bpy.types.Scene.ninesync_output_sources
     for name in (
+        "ninesync_unlink",
         "ninesync_rigify_free",
         "ninesync_rigify_target",
         "ninesync_rigify_controls",

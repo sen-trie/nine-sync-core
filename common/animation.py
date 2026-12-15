@@ -187,7 +187,7 @@ def rewrite_fcurve(fcurve, frames, values, key_type=None):
 # overwrites the range the PMM covers. 'sources' overrides which action is read
 # (clip workflow), 'keep_all' marks paths saved in full. Constraint curves are
 # skipped because the bridge recreates them.
-def snapshot_outside(owners, low, high, sources=None, keep_all=None):
+def snapshot_outside(owners, low, high, sources=None, keep_all=None, *, exclude_span=None):
     saved = []
     low, high = low - FRAME_EPSILON, high + FRAME_EPSILON
     for owner in owners:
@@ -224,6 +224,10 @@ def snapshot_outside(owners, low, high, sources=None, keep_all=None):
             elif not everything:
                 selected = (point for point in keyframes if point.co[0] < low or point.co[0] > high)
             for point in selected:
+                # A different project's keys can extend past the incoming span.
+                # Preserve artist keys in the gap between disjoint ranges.
+                if exclude_span and exclude_span[0] - FRAME_EPSILON <= point.co[0] <= exclude_span[1] + FRAME_EPSILON:
+                    continue
                 points.append(
                     (
                         point.co[0],

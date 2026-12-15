@@ -35,13 +35,14 @@ def inspect_model_items(self, context):
 
 # Poll for the target picker: only mmd_tools model roots.
 def is_mmd_root(self, obj):
-    return getattr(obj, "mmd_type", "") == "ROOT"
+    return getattr(obj, "mmd_type", "") == "ROOT" and self.id_data.objects.get(obj.name) == obj
 
 
 # Poll for the export camera picker: only mmd_tools camera rig roots, the one form
 # mmd_tools' VMD exporter can read.
 def is_mmd_camera(self, obj):
-    return obj.type == "EMPTY" and getattr(obj, "mmd_type", "") == "CAMERA"
+    return (obj.type == "EMPTY" and getattr(obj, "mmd_type", "") == "CAMERA"
+            and self.id_data.objects.get(obj.name) == obj)
 
 
 # Hides scene and light actions from the per-model clip pickers.
@@ -207,7 +208,7 @@ class MMDBridgeExportProp(PropertyGroup):
     target: PointerProperty(
         name="Mesh",
         type=bpy.types.Object,
-        poll=lambda self, obj: obj.type == "MESH",
+        poll=lambda self, obj: obj.type == "MESH" and self.id_data.objects.get(obj.name) == obj,
     )
     colors: CollectionProperty(type=MMDBridgePropColor)
     show_colors: BoolProperty(name="Colors", default=False)
@@ -304,6 +305,9 @@ class ExportOptions:
 
 
 class MMDBridgeSettings(ImportOptions, ExportOptions, PropertyGroup):
+    # Preserve aliases stored by earlier versions without using them as filenames.
+    project_name: StringProperty(options={"HIDDEN"})
+    project_fx: StringProperty(options={"HIDDEN"})
     filepath: StringProperty(name="PMM File", subtype="FILE_PATH")
     status: StringProperty(default="Idle")
     scale_warning_dismissed_for: FloatProperty(default=-1.0)

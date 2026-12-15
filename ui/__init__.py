@@ -1,4 +1,15 @@
 from .setup_review import NineSyncSetupItem, NINESYNC_UL_setup
+from .projects import (
+    NineSyncUnlinkItem,
+    NineSyncUnlinkPreview,
+    NINESYNC_UL_unlink_objects,
+    NINESYNC_PT_unlink_project,
+    NINESYNC_PT_manage_projects,
+    NINESYNC_OT_switch_project,
+    NINESYNC_OT_manage_projects,
+    NINESYNC_OT_relink_project,
+    NINESYNC_OT_unlink_project,
+)
 from .operators import (
     NINESYNC_FH_project,
     MMDBRIDGE_OT_clean,
@@ -35,7 +46,6 @@ from .panels.remap import (
     NINESYNC_UL_rigify_free,
     NINESYNC_UL_rigify_map,
 )
-from .panels.readout import MMDBRIDGE_PT_readout
 from .panels.tools import NINESYNC_PT_tools
 from .preferences import NineSyncPreferences
 from .properties import (
@@ -53,6 +63,10 @@ from .properties import (
 # Registration order matters: property groups before what uses them, parent
 # panels before their children.
 CLASSES = (
+    NineSyncUnlinkItem,
+    NineSyncUnlinkPreview,
+    NINESYNC_UL_unlink_objects,
+    NINESYNC_PT_unlink_project,
     NineSyncSetupItem,
     NINESYNC_UL_setup,
     MMDBridgeControlName,
@@ -66,6 +80,11 @@ CLASSES = (
     MMDBridgeExportProp,
     MMDBridgeSettings,
     MMDBRIDGE_OT_sync_now,
+    NINESYNC_PT_manage_projects,
+    NINESYNC_OT_switch_project,
+    NINESYNC_OT_manage_projects,
+    NINESYNC_OT_relink_project,
+    NINESYNC_OT_unlink_project,
     NINESYNC_OT_one_click_setup,
     NINESYNC_FH_project,
     NINESYNC_OT_preview,
@@ -94,7 +113,6 @@ CLASSES = (
     NINESYNC_PT_remap,
     MMDBRIDGE_PT_options,
     MMDBRIDGE_PT_camera,
-    MMDBRIDGE_PT_readout,
     MMDBRIDGE_PT_audio,
     NINESYNC_PT_inspector,
     NINESYNC_PT_tools,

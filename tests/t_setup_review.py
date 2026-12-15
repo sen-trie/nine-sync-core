@@ -123,6 +123,150 @@ checks.check("picker lists all four applications",
 picker.filepath = path
 setup.invoke(picker, context, None)
 checks.check("a dropped project goes directly to review", picker.execute.called)
+checks.check("linking remains the import default", setup_props["link_syncer"].default)
+settings.filepath = "previous.pmm"
+settings.status = "previous status"
+settings.scene_record = "previous scene"
+settings.targets.clear()
+previous = settings.targets.add()
+previous.key = "previous model"
+previous.sync_record = "previous animation"
+token = ui.review_token(os.stat(path).st_mtime_ns, ui.fx_provider())
+with patch.object(core.ui.operators, "mmd_tools_available", return_value=True), \
+     patch.object(engine, "import_scene_elements", return_value=0) as imported:
+    result = bpy.ops.ninesync.one_click_setup(filepath=path, reviewed=token, link_syncer=False)
+    checks.check("one-time import executes the scene pass", result == {"FINISHED"} and imported.called)
+checks.check("one-time import preserves the previous link and records",
+             settings.filepath == "previous.pmm" and settings.scene_record == "previous scene"
+             and settings.status == "previous status"
+             and [(r.key, r.sync_record) for r in settings.targets] == [("previous model", "previous animation")])
+checks.check("one-time import releases temporary settings", not scene.is_property_set("ninesync_import"))
+settings.property_unset("filepath")
+settings.targets.clear()
+driver = engine.SyncDriver(scene, path=path, one_time=True)
+driver.step()
+driver.cancel()
+while driver.step():
+    pass
+checks.check("cancelled one-time import leaves an empty Syncer",
+             driver.outcome == "cancelled" and not settings.filepath and not settings.targets
+             and not scene.is_property_set("ninesync_import"))
+
+# The first link can be a pre-profile .blend. Keep the public scene pointer
+# stable while moving all project-specific data between the saved profiles.
+projects = core.sync.projects
+counts = core.ui.projects.unlink_counts
+summary_text = core.ui.projects.unlink_summary
+shared_rows = [(str(i), "Shared with other.pmm") for i in range(10)]
+checks.check("all shared links show a notice without a disclosure label",
+             summary_text(shared_rows, {"other.pmm"}) ==
+             ("All 10 objects are shared with other projects and will be kept.", ""))
+checks.check("one shared object uses the singular",
+             summary_text(shared_rows[:1], {"other.pmm"})[0] == "This object is shared with other projects and will be kept.")
+checks.check("mixed, empty and cross-scene links are distinguished",
+             summary_text(shared_rows[:1] + [("Local", "")], {"other.pmm"}) == ("", "Delete 1 and keep 1 object")
+             and summary_text([], set()) == ("No linked objects.", "")
+             and "other projects" not in summary_text([("Rig", "Shared with Scene B")], set())[0])
+checks.check("unlink counts omit empty keep totals and agree with the final count",
+             [counts(2, 0), counts(1, 0), counts(1, 1), counts(2, 3)] ==
+             ["Delete 2 objects", "Delete 1 object", "Delete 1 and keep 1 object", "Delete 2 and keep 3 objects"])
+
+def preview_list(delete, notice):
+    preview = SimpleNamespace(filepath="test.pmm", items=shared_rows, counts="", notice=notice, delete_objects=delete)
+    panel = Mock()
+    context = SimpleNamespace(window_manager=SimpleNamespace(ninesync_unlink=preview))
+    core.ui.projects.NINESYNC_PT_unlink_project.draw(panel, context)
+    return panel.layout.column.return_value.box.return_value.column.return_value.template_list
+
+
+checks.check("deletion details stay hidden until requested", not preview_list(False, "").called)
+for delete, notice in ((True, ""), (False, "All objects are shared.")):
+    listing = preview_list(delete, notice)
+    checks.check("long unlink list opens immediately with five visible rows " + str(delete),
+                 listing.called and listing.call_args.kwargs["rows"] == listing.call_args.kwargs["maxrows"] == 5)
+
+for extension in (".pmm", ".mmdxproj", ".nmm", ".nma"):
+    profile = SimpleNamespace(filepath="source" + extension, project_name="Marisa")
+    checks.check("filename ignores alias " + extension, projects.title(profile) == profile.filepath)
+    profile.project_name = "Marisa" + extension
+    checks.check("alias with extension ignored " + extension, projects.title(profile) == profile.filepath)
+    profile.project_name = ""
+    checks.check("original filename " + extension, projects.title(profile) == profile.filepath)
+settings.filepath = path
+settings.project_name = "Original"
+settings.sync_light = False
+settings.audio_path = "//music.wav"
+settings.scene_record = "original scene"
+row = settings.targets.add()
+row.key = "0:shared"
+row.target = bpy.data.objects.new("Original rig", None)
+scene.collection.objects.link(row.target)
+row.clip = bpy.data.actions.new("Original action")
+row.rigify_mode = "RIGIFY"
+row.rigify_slots.add().control = "hand"
+row.sync_record = "original model"
+row.enabled = False
+other_path = os.path.join(os.path.dirname(path), "other.pmm")
+projects.activate(scene, other_path)
+checks.check("new project starts with independent settings and targets",
+             settings.sync_light and not settings.targets and not settings.audio_path and not settings.scene_record)
+settings.project_name = "Other"
+settings.targets.add().key = "0:shared"
+scene.ninesync_projects[0].targets[0].target.name = "Renamed rig"
+with patch.object(engine, "sync_steps") as steps:
+    bpy.ops.ninesync.switch_project(project="0")
+    checks.check("switching never runs sync", not steps.called)
+row = settings.targets[0]
+checks.check("switch restores settings, actions, rig references and nested remap slots",
+             settings.filepath == path and settings.project_name == "Original" and not settings.sync_light
+             and settings.scene_record == "original scene" and settings.audio_path == "//music.wav"
+             and row.target.name == "Renamed rig" and row.clip.name == "Original action"
+             and row.rigify_mode == "RIGIFY" and row.rigify_slots[0].control == "hand"
+             and row.sync_record == "original model" and not row.enabled)
+projects.activate(scene, other_path)
+checks.check("reopening an existing path reuses its profile",
+             len(scene.ninesync_projects) == 1 and settings.project_name == "Other"
+             and settings.targets[0].target is None)
+bpy.ops.ninesync.unlink_project(index=-1)
+checks.check("unlink restores the remaining project", settings.filepath == path and not scene.ninesync_projects)
+bpy.ops.ninesync.unlink_project(index=-1)
+checks.check("unlinking the last project keeps the scene contents",
+             not settings.filepath and not settings.targets and "Renamed rig" in scene.objects)
+
+settings.filepath = path
+settings.project_name = "zeta"
+shared = scene.objects["Renamed rig"]
+settings.targets.add().target = shared
+unique = bpy.data.objects.new("Only here", None)
+scene.collection.objects.link(unique)
+settings.targets.add().target = unique
+other_scene = bpy.data.scenes.new("Shared object check")
+cross_scene = bpy.data.objects.new("In two scenes", None)
+for owner in (scene, other_scene):
+    owner.collection.objects.link(cross_scene)
+settings.targets.add().target = cross_scene
+projects.activate(scene, other_path)
+settings.project_name = "Alpha"
+settings.targets.add().target = shared
+items = core.ui.projects.project_items(None, bpy.context)
+checks.check("display order keeps the original project indices",
+             [(i[0], i[1]) for i in items] == [("0", "kagamine.pmm"), ("-1", "other.pmm")])
+planned, summary = projects.unlink_plan(scene, 0)
+checks.check("unlink preview names sharing projects and scenes",
+             planned == {unique} and dict(summary) == {
+                 "Only here": "", "Renamed rig": "Shared with other.pmm",
+                 "In two scenes": "Shared with Shared object check"})
+short_path = "D:/a.pmm"
+long_path = "D:/directory/" * 8 + "example.pmm"
+wrap = core.ui.projects.wrapped_lines
+checks.check("only wrap paths that overflow", list(wrap(short_path, 166)) == [short_path]
+             and len(list(wrap(long_path, 166))) > 1 and "".join(wrap(long_path, 166)) == long_path)
+bpy.ops.ninesync.unlink_project(index=0, delete_objects=True)
+checks.check("deletion skips targets shared with projects or scenes",
+             "Only here" not in scene.objects and settings.targets[0].target == shared
+             and "In two scenes" in scene.objects and "In two scenes" in other_scene.objects)
+bpy.ops.ninesync.unlink_project(index=-1)
+checks.check("delete is opt-in on every unlink", "Renamed rig" in scene.objects)
 
 if folder:
     fx = load("ninesync_fx")
@@ -140,6 +284,15 @@ if folder:
         op.accessories[0].selected = False
         provider.apply_selection(scene, project, ui.selected(op.accessories), {row.key})
         checks.check("accessory exclusion takes precedence", not row.enabled)
+        settings.filepath = path
+        standalone = scene.ninesync_fx.accessories.add()
+        standalone.key, standalone.standalone = "standalone", True
+        projects.activate(scene, other_path)
+        checks.check("standalone accessories stay in the scene",
+                     [a.key for a in scene.ninesync_fx.accessories] == ["standalone"])
+        projects.activate(scene, path)
+        row = next(a for a in scene.ninesync_fx.accessories if not a.standalone)
+        checks.check("project restores accessory and effect choices", not row.enabled and not row.use_effect)
         with tempfile.TemporaryDirectory() as tmp:
             shader = Path(tmp) / "partial.fx"
             source = Path(accessory.path).with_suffix(".fx").read_text()
@@ -151,6 +304,24 @@ if folder:
             shader.unlink()
             effect = review().effects[0]
             checks.check("missing effect stays off", not effect.available and not effect.selected)
+        collection = bpy.data.collections.new("FX unlink test")
+        scene.collection.children.link(collection)
+        scene.ninesync_fx.accessory_collection = collection
+        shared_key = row.key
+        scene.ninesync_fx.accessories.add().key = "exclusive"
+        for key in ("standalone", "exclusive", shared_key):
+            obj = bpy.data.objects.new(key, None)
+            obj["mmd_bridge_accessory"] = key
+            collection.objects.link(obj)
+        projects.activate(scene, other_path)
+        scene.ninesync_fx.accessories.add().key = shared_key
+        planned, summary = projects.unlink_plan(scene, 0)
+        checks.check("FX preview distinguishes shared and exclusive accessories",
+                     {obj.name for obj in planned} == {"exclusive"}
+                     and dict(summary)[shared_key] == "Shared with other.pmm")
+        bpy.ops.ninesync.unlink_project(index=0, delete_objects=True)
+        checks.check("delete keeps standalone and shared FX accessories",
+                     set(collection.objects.keys()) == {"standalone", shared_key})
     fx.unregister()
 core.unregister()
 checks.finish()

@@ -48,7 +48,7 @@ def model_scale(settings, armature, instance_scale=1.0, *, base_scale=None):
 def export_scale(settings):
     if settings.auto_scale:
         for item in settings.export_items:
-            if item.enabled and target_usable(item.target):
+            if item.enabled and target_usable(item.target, settings.id_data):
                 size = getattr(item.target, "empty_display_size", 0.0)
                 if size > 0.0:
                     return size * 0.2

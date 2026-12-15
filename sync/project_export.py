@@ -29,6 +29,7 @@ from .morphs import expand_group_morph, group_morph_table
 from .retime import retime_factor, retime_keys, retime_project
 from .root_motion import has_root_motion
 from .scale import export_scale
+from .projects import activate
 from .sync_state import rig_layout
 from .targets import refresh_targets, target_usable
 from .tempfiles import remove_file, temp_vmd_path
@@ -62,13 +63,14 @@ def find_pmx_path(root):
     return ""
 
 
-# Keeps the export checklist in step with the mmd_tools models in the file: new
+# Keeps the export checklist in step with the mmd_tools models in the scene: new
 # models are added enabled, vanished ones dropped, and a missing PMX path re-found.
 def refresh_export_items(settings):
+    scene = settings.id_data
     roots = [
         o
-        for o in bpy.data.objects
-        if getattr(o, "mmd_type", "") == "ROOT" and target_usable(o)
+        for o in scene.objects
+        if getattr(o, "mmd_type", "") == "ROOT" and target_usable(o, scene)
     ]
     for index in reversed(range(len(settings.export_items))):
         if settings.export_items[index].target not in roots:
@@ -425,11 +427,12 @@ def linked_play_range(settings, roots):
 # root, so the first sync back after editing in MMD touches the same objects. Opt-in:
 # this is the only part of an export that writes to the .blend.
 def link_to_syncer(scene, settings, out_path, roots):
+    project = parse_pmm_file(out_path)
+    activate(scene, out_path)
     if fps_differs(scene) and not settings.retime_fps:
         settings.retime_fps = True
         log.info("scene is %g fps; Retime to Scene FPS turned on so sync matches", scene_fps(scene))
     settings.filepath = out_path
-    project = parse_pmm_file(out_path)
     refresh_targets(settings, project)
     by_key = {t.key: t for t in settings.targets}
     for model, (root, path) in zip(project.models, roots):
@@ -446,7 +449,7 @@ def link_to_syncer(scene, settings, out_path, roots):
 # timeline is stepped to read motion and put back. See link_to_syncer for the exception.
 # With no model checked it still writes a project holding the camera and props.
 def create_pmm(scene, settings, out_path):
-    items = [i for i in settings.export_items if i.enabled and i.target is not None]
+    items = [i for i in settings.export_items if i.enabled and target_usable(i.target, scene)]
     template = template_path()
     if not os.path.isfile(template):
         raise PmmError("PMM template missing: %s" % template)
@@ -486,6 +489,8 @@ def create_pmm(scene, settings, out_path):
     rig_root = settings.export_camera_object if settings.export_animation else None
     if rig_root is not None:
         camera = child_of_type(rig_root, "CAMERA")
+        if rig_root.name not in scene.objects or (camera and camera.name not in scene.objects):
+            raise PmmError("Select an MMD camera in the current scene.")
         entries = {rig_root: []}
         if camera is not None:
             entries[camera] = []
@@ -503,7 +508,8 @@ def create_pmm(scene, settings, out_path):
             int(round(scene.frame_start / factor)),
             int(round(scene.frame_end / factor)),
         )
-    props = [i.target for i in settings.export_props if i.enabled and i.target is not None]
+    props = [i.target for i in settings.export_props
+             if i.enabled and i.target is not None and scene.objects.get(i.target.name) == i.target]
     accessories = collect_accessories(scene, settings, props, out_path) if props else []
     prop_count = len(accessories)
     if settings.export_animation and settings.export_markers:

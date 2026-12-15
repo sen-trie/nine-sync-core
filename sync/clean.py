@@ -30,6 +30,7 @@ from .mmd_tools_link import mmd_tools_modules
 from .rigging.neo_gaze import restore_gaze_feedback
 from .outside_parent import remove_outside_constraints
 from .rigs import remove_rig, studio_camera_rigs
+from .targets import target_usable
 from .mmdx12.studio_placement import clear_keyed_placement
 from .rigging.twist_ik import remove_twist_aims
 from .uv_morphs import clear_uv_channels
@@ -169,7 +170,8 @@ def clean_camera_light(scene, counts):
         for mmd_type in ("CAMERA", "LIGHT"):
             root = find_rig_root(collection, mmd_type)
             while root is not None:
-                remove_rig(root)
+                if not remove_rig(scene, root):
+                    break
                 counts["rigs"] += 1
                 root = find_rig_root(collection, mmd_type)
         if not collection.objects and not collection.children:
@@ -177,8 +179,8 @@ def clean_camera_light(scene, counts):
     studio_collection = find_scene_collection(scene, STUDIO_CAMERA_COLLECTION)
     if studio_collection is not None:
         for root, _camera in studio_camera_rigs(scene).values():
-            remove_rig(root)
-            counts["rigs"] += 1
+            if remove_rig(scene, root):
+                counts["rigs"] += 1
         if not studio_collection.objects and not studio_collection.children:
             bpy.data.collections.remove(studio_collection)
     purge_actions(ACTION_PREFIX + "StudioCamera_")
@@ -212,10 +214,11 @@ def run_clean(scene, settings, options):
     }
     for item in settings.targets:
         # What the record describes is about to go, so the next sync must not skip.
-        if options["animation"] or options["uv"]:
-            item.sync_record = ""
+        if not options["animation"] and not options["uv"]:
+            continue
+        item.sync_record = ""
         root = item.target
-        if root is None:
+        if not target_usable(root, scene):
             continue
         try:
             if options["animation"]:
@@ -255,6 +258,9 @@ def run_clean(scene, settings, options):
         purge_actions(ACTION_PREFIX)
     if options["scene"]:
         settings.scene_record = ""
+        for profile in scene.ninesync_projects:
+            profile.scene_record = ""
+        scene.ninesync_output_sources = ""
         clean_camera_light(scene, counts)
     if options.get("fx"):
         for result in hooks.run("clean", scene, options):

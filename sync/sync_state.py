@@ -276,6 +276,16 @@ def read_scene_record(settings, source):
     return record if record.get("source") == source else None
 
 
+# A profile records its last sync, while the actual scene can only hold one
+# camera/light output per channel. Disabled channels keep their previous owner.
+def output_sources(scene):
+    try:
+        data = json.loads(scene.ninesync_output_sources or "{}")
+    except ValueError:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
 # Saves one scene part after it imported successfully. A record of another PMM is
 # replaced, not merged.
 def write_scene_part(settings, source, kind, planned):
@@ -289,6 +299,10 @@ def write_scene_part(settings, source, kind, planned):
         "outputs": scene_outputs(settings.id_data, kind),
     }
     settings.scene_record = json.dumps(record, sort_keys=True, ensure_ascii=False)
+    scene = settings.id_data
+    owners = output_sources(scene)
+    owners[kind] = {"source": source, "range": planned.frame_range}
+    scene.ninesync_output_sources = json.dumps(owners)
 
 
 # A failed camera or light import may have half-rebuilt its rig, so its record goes.

@@ -66,6 +66,7 @@ from .sync_state import (
     part_outputs,
     read_record,
     read_scene_record,
+    output_sources,
     rig_layout,
     scene_outputs,
 )
@@ -113,6 +114,7 @@ class PartPlan:
         self.keys = 0
         self.tracks = {}
         self.before = None
+        self.previous_source_range = None
         self.changed = None
         self.forced = False
         self.legacy_settings = ()
@@ -1075,8 +1077,8 @@ def dynamic_focus_inputs(scene, project, models, camera):
     return (0, math.ceil(end)), dependencies
 
 
-def plan_projection(scene, project, camera_plan):
-    if not scene.mmd_bridge.sync_camera or project.scene_error or not project.camera_keys:
+def plan_projection(scene, project, camera_plan, settings):
+    if not settings.sync_camera or project.scene_error or not project.camera_keys:
         return None
     rig = find_scene_rig(scene, "camera")
     camera = rig[1] if rig else None
@@ -1107,11 +1109,16 @@ def plan_projection(scene, project, camera_plan):
 def plan_scene(scene, project, settings, source, force, check_edits=True, models=()):
     record = read_scene_record(settings, source)
     note = "PMM file changed" if record is None and settings.scene_record else "Not synced yet"
+    replaced = {kind: owner for kind, owner in output_sources(scene).items()
+                if isinstance(owner, dict) and owner.get("source") != source}
+    if record and replaced:
+        for kind in replaced:
+            record.get("parts", {}).pop(kind, None)
     parts = {
         kind: plan_scene_part(kind, scene, project, settings, record, note, force, check_edits)
         for kind in SCENE_KINDS
     }
-    projection = plan_projection(scene, project, parts["camera"])
+    projection = plan_projection(scene, project, parts["camera"], settings)
     if projection is not None:
         parts["projection"] = projection
     focus = project.focus_keys
@@ -1121,6 +1128,12 @@ def plan_scene(scene, project, settings, source, force, check_edits=True, models
     if focus is not None and (aperture_keys(project) or scene_outputs(scene, "aperture", True)):
         parts["aperture"] = plan_scene_part("aperture", scene, project, settings, record, note, force, check_edits)
     parts.update(plan_extra_cameras(scene, project, settings, record, note, force, check_edits))
+    for kind, owner in replaced.items():
+        part = parts.get(kind)
+        if part is not None and part.runs:
+            part.previous_source_range = owner.get("range")
+            if not force and record is not None:
+                part.reason = "Another project last synced this channel"
     return parts
 
 
@@ -1135,8 +1148,9 @@ def source_identity(settings):
 # so the two cannot disagree. force_keys limits a forced run to those rows. check_edits
 # off (a sync) hashes actions only where that changes what runs, so an unchanged sync
 # may not name an edited clip in the log; the preview keeps it on and names every one.
-def build_plan(scene, project, force=False, force_keys=(), check_edits=True, bone_maps=None):
-    settings = scene.mmd_bridge
+def build_plan(scene, project, force=False, force_keys=(), check_edits=True, bone_maps=None, *, settings=None):
+    if settings is None:
+        settings = scene.mmd_bridge
     plan = SyncPlan()
     plan.factor = retime_factor(scene, settings)
     source = source_identity(settings)
