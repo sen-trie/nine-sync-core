@@ -5,6 +5,7 @@ import bpy
 
 from ..common.logger import log
 from ..common.scene_utils import model_key
+from .import_acceleration import ModelImports
 from .rigging.pmx_visibility import file_stamp, remember_visibility
 from .targets import refresh_targets, target_usable
 
@@ -13,6 +14,9 @@ SEARCH_DEPTH = 4
 SEARCH_LIMIT = 4000
 _SCALAR_SDEF_SKIP = re.compile(
     r"mmd_sdef_driver\(self, obj, bulk_update=False, use_skip=True, use_scale=(?:True|False)\)"
+)
+_AUTO_SDEF_RESULT = re.compile(
+    r"mmd_sdef_driver\(self, obj, bulk_update=(True|False), use_skip=False, use_scale=False\)"
 )
 
 
@@ -68,7 +72,27 @@ def import_pmx(path, scale):
     return made[0] if made else None
 
 
-def bind_pmx_sdef(root):
+def _sdef_mode(obj):
+    """Read the result of a fresh automatic bind without changing its driver."""
+    keys = obj.data.shape_keys
+    skinning = keys.key_blocks.get("mmd_sdef_skinning")
+    if skinning is None or not keys.animation_data:
+        return None
+    curve = keys.animation_data.drivers.find(skinning.path_from_id("value"))
+    if not curve or curve.driver.type != "SCRIPTED" or not curve.driver.use_self:
+        return None
+    match = _AUTO_SDEF_RESULT.fullmatch(curve.driver.expression)
+    if not match:
+        return None
+    # The bind operator exposes "1" for Normal and "2" for Bulk.
+    mode = "2" if match[1] == "True" else "1"
+    prop = bpy.ops.mmd_tools.sdef_bind.get_rna_type().properties.get("mode")
+    if prop and prop.type == "ENUM" and mode in prop.enum_items:
+        return mode
+    return None
+
+
+def bind_pmx_sdef(root, *, modes=None, source=None):
     """Activate the SDEF data MMD Tools stored during PMX import."""
     if not getattr(getattr(root, "mmd_root", None), "use_sdef", False):
         return
@@ -118,10 +142,22 @@ def bind_pmx_sdef(root):
             log.info("disabled the scalar SDEF cache shortcut on '%s'", obj.name)
     if not unbound:
         return
+    # Only freshly imported, single-mesh bindings have an unambiguous match.
+    # Cache the operator option alone. Each copy still gets its own driver.
+    key = None
+    if modes is not None and source is not None and len(meshes) == len(unbound) == 1:
+        key = (source, len(unbound[0].data.vertices))
+    options = {"use_skip": False}
+    if key is not None and key in modes:
+        options["mode"] = modes[key]
     try:
         with bpy.context.temp_override(selected_objects=unbound):
             # The bone cache spans evaluation graphs, but the deformed vertices do not.
-            bpy.ops.mmd_tools.sdef_bind(use_skip=False)
+            result = bpy.ops.mmd_tools.sdef_bind(**options)
+        if key is not None and key not in modes and "FINISHED" in result:
+            mode = _sdef_mode(unbound[0])
+            if mode is not None:
+                modes[key] = mode
     except RuntimeError as error:
         log.warning("project import: could not bind SDEF on '%s': %s", root.name, error)
 
@@ -132,6 +168,8 @@ def bind_pmx_sdef(root):
 def setup_models(settings, project, pmm_path, scale, selected=None, assignments=None):
     refresh_targets(settings, project, assignments)
     by_key = {model_key(m): m for m in project.models}
+    pending = []
+    resolved = {}
     imported, missing, failed = [], [], []
     for item in settings.targets:
         if selected is not None:
@@ -143,25 +181,42 @@ def setup_models(settings, project, pmm_path, scale, selected=None, assignments=
         model = by_key.get(item.key)
         if model is None:
             continue
-        path = find_model_file(model, pmm_path)
+        # Source-ID models require an exact path. Only PMM slots can search
+        # beside the project when the stored file has moved.
+        lookup = (model.path, bool(getattr(model, "source_id", "")))
+        if lookup not in resolved:
+            resolved[lookup] = find_model_file(model, pmm_path)
+        path = resolved[lookup]
         if path is None:
             log.warning("project import: PMX for '%s' not found (%s)", item.pmm_name, model.path)
             missing.append(item.pmm_name)
             continue
+        pending.append((item, model, path))
+
+    # MMD Tools builds physics inside import_pmx. Never yield with its temporary
+    # bindings installed or before the new root has been linked to its row.
+    skinning = []
+    if pending:
+        imports = ModelImports(path for _, _, path in pending)
+    for item, model, path in pending:
         try:
             stamp = file_stamp(path)
         except OSError:
             stamp = None
-        root = import_pmx(path, scale)
+        with imports.model(path):
+            root = import_pmx(path, scale)
         if root is None:
             failed.append(item.pmm_name)
             continue
         root["ninesync_pmx_path"] = path
         remember_visibility(root, model, path, stamp)
         if path.lower().endswith(".pmx"):
-            bind_pmx_sdef(root)
+            skinning.append((root, item.pmm_name, (path, stamp) if stamp is not None else None))
         item.target = root
         item.enabled = True
         imported.append(item.pmm_name)
         log.info("project import: imported '%s' from %s at scale %g as '%s'", item.pmm_name, path, scale, root.name)
+    sdef_modes = {}
+    for root, name, source in skinning:
+        bind_pmx_sdef(root, modes=sdef_modes, source=source)
     return imported, missing, failed

@@ -1,18 +1,19 @@
 import importlib
 import json
 import os
+import random
+import struct
 import sys
 from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from support import REPO, Checks, load, stage
+from support import REPO, Checks, load, sample_morph, stage
 
 import bpy
 
 
-# Change detection and planning without mmd_tools, so CI covers them. Rigs here are plain
-# armatures; tests/manual/validate_sync_plan.py runs the same rules against real imports.
+# Change detection and planning with plain armatures, without mmd_tools.
 stage("ninesync")
 core = load("ninesync")
 core.register()
@@ -388,6 +389,102 @@ timing.finish_timings("ok")
 with timing.phase("idle"):
     pass
 checks.check("no run, no record", "idle" not in timings.totals)
+
+
+morph_keys = importlib.import_module("ninesync.sync.morph_keys")
+
+retime = importlib.import_module("ninesync.sync.retime")
+
+# The cached VMD interpolation row equals the plain conversion for any input type.
+rng = random.Random(3)
+for _ in range(50):
+    source = bytes(rng.randrange(128) for _ in range(16))
+    plain = pmm.vmd_interpolation_row.__wrapped__(source)
+    if pmm.interpolation_to_vmd(source) != plain or pmm.interpolation_to_vmd(bytearray(source)) != plain:
+        checks.check("cached interpolation row matches", False, source)
+        break
+else:
+    checks.check("cached interpolation row matches", True)
+
+
+def bone_key(frame, x=0.0):
+    return pmm.BoneKey(frame, (x, 0.0, 0.0), (0.0, 0.0, 0.0, 1.0), bytes(range(16)))
+
+
+names = ["a", "b", "c"]
+tracks = [[bone_key(0), bone_key(5, 1.0)], [bone_key(0)], []]
+whole, table = motion.fingerprint_and_digests(names, tracks, motion.pack_bone_key)
+checks.check("one-pass fingerprint equals digest_tracks", whole == motion.digest_tracks(names, tracks, motion.pack_bone_key))
+
+# Vectorised morph sampling is bit-identical to the loop, key frames included.
+bad = 0
+for _ in range(400):
+    frames = sorted(rng.sample(range(0, 300), rng.randint(1, 10)))
+    keys = [pmm.MorphKey(f, struct.unpack("<f", struct.pack("<f", rng.uniform(-1, 1)))[0]) for f in frames]
+    probe = sorted(set(frames) | set(rng.sample(range(-5, 310), 25)))
+    for frame, value in zip(probe, morph_keys.sample_morph_many(keys, probe)):
+        bad += float(value) != sample_morph(keys, frame)
+checks.check("vectorised morph sampling is bit-identical", bad == 0, bad)
+
+# A record hashed with a released add-on version still matches.
+settings = scene.mmd_bridge
+root = bpy.data.objects.new("rig_root", None)
+current, legacy = plan_mod.part_settings("motion", scene, settings, root, "sig", None)
+old = plan_mod.digest_values(
+    ((0, 5, 0), plan_mod.mmd_tools_version(), round(retime.retime_factor(scene, settings), 6), round(plan_mod.current_scale(settings), 6), True, False, root.name),
+    "CURVE",
+    None,
+    "sig",
+)
+checks.check("0.5.0 motion hash is a legacy match", old in legacy and current not in legacy)
+saved = {"settings": old, "outputs": []}
+part = plan_mod.PartPlan("motion")
+part.exists, part.settings, part.legacy_settings = True, current, legacy
+plan_mod.decide(part, saved, "", [], False, True)
+checks.check("legacy record skips and is marked for upgrade", part.operation == plan_mod.SKIP and part.upgrade)
+
+template = open(os.path.join(REPO, "assets", "kagamine.pmm"), "rb").read()
+base = pmm.parse_pmm(template)
+
+# The shared PMM reader reuses only exact source bytes and gives every caller its own copy.
+project_readers = importlib.import_module("ninesync.project_readers")
+project_readers.clear_pmm_cache()
+cached_project = project_readers.read_pmm(template)
+retime.retime_project(cached_project, 2.0)
+cached_project.models[0].bones[0].clear()
+cached_project.models[0].outside_bones[(0, 0)] = "an edited binding"
+cached_project.models[0].opaque.clear()
+fresh = project_readers.read_pmm(bytes(bytearray(template)))
+checks.check("same PMM bytes reuse the parse", project_readers._parsed_pmm.cache_info().hits == 1)
+checks.check("retiming and editing a returned PMM leaves the cached project intact",
+             fresh.camera_keys == base.camera_keys and fresh.models[0].bones == base.models[0].bones
+             and fresh.models[0].outside_bones == base.models[0].outside_bones
+             and fresh.models[0].opaque == base.models[0].opaque)
+original_model = fresh.models[0]
+other_model = project_readers.read_pmm(template).models[0]
+with patch.object(motion, "fingerprint_and_digests", wraps=motion.fingerprint_and_digests) as pack:
+    fingerprint, tracks = motion.bone_fingerprint(original_model)
+    tracks.clear()
+    reused, other_tracks = motion.bone_fingerprint(other_model)
+    checks.check("PMM copies reuse bone packing and receive independent digest tables",
+                 pack.call_count == 1 and reused == fingerprint and bool(other_tracks))
+    key = other_model.bones[0][0]
+    x, y, z = key.location
+    other_model.bones[0][0] = key._replace(location=(-x, y, z))
+    edited, _ = motion.bone_fingerprint(other_model)
+    intact, _ = motion.bone_fingerprint(original_model)
+    checks.check("replacing a bone key bypasses the source fingerprint without overwriting it",
+                 pack.call_count == 2 and edited != fingerprint and intact == fingerprint)
+    other_model.bone_names[0] += " renamed"
+    renamed, _ = motion.bone_fingerprint(other_model)
+    checks.check("renaming a parsed track bypasses its source fingerprint",
+                 pack.call_count == 3 and renamed != edited)
+    retime.retime_project(fresh, 2.0)
+    motion.bone_fingerprint(original_model)
+    checks.check("retimed tracks are packed in their current time base", pack.call_count == 4)
+project_readers.read_pmm(template[:-1] + bytes((template[-1] ^ 1,)))
+checks.check("same-length PMM edits parse again", project_readers._parsed_pmm.cache_info().misses == 2)
+project_readers.clear_pmm_cache()
 
 core.unregister()
 checks.finish()
