@@ -19,7 +19,6 @@ Run from the repo root. Automated checks use generated inputs and the checked-in
 | `t_export_fixes.py`            | Blender or `bpy`                                       | baked tracks retimed with cuts held, export merging NLA clips with the active action, initial keys, IDs put back, hidden bones holding one pose, morph un-bake thinning, scene-local model selection, name truncation, accessory flags and play ranges |
 | `t_outside_parent.py`          | Blender or `bpy`                                       | outside-parent transitions on synthetic rigs |
 | `t_project_readers.py`         | Blender or `bpy`                                       | generated Studio, nanoem and MikuMikuStudio projects and archive paths |
-| `manual/check_install.py`      | Blender                                                | extension zip: install, enable, restart, preferences id, uninstall                                                                                                                                              |
 
 FX is found through `NINESYNC_FX` or a sibling folder `nine-sync-fx` / `ninesync-fx`. Without it the registration test covers core alone. `check_static.py --require-fx` fails instead of skipping the comparison.
 
@@ -44,14 +43,6 @@ blender --background --factory-startup --python tests/t_export_fixes.py
 ```
 
 With the wheel (`pip install bpy==5.3.0`, Python 3.13) use `python tests/t_registration.py` and so on. `tests/support.py` lowers `MIN_BLENDER` for older wheels. CI (`.github/workflows/ci.yml`) runs these on the wheel, which is not Blender 5.3.
-
-## Extension installation check
-
-Run with a Blender executable. The script builds Core from the checkout and uses a temporary Blender profile.
-
-```sh
-python tests/manual/check_install.py /path/to/blender
-```
 
 ## Optional performance checks
 

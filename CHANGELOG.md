@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.11.0
+
+- Show import progress of PMX models in the 3D viewport.
+- Speed up imports for projects that reuse PMX files or contain many rigid bodies and joints.
+- Simplified UI of **Create PMM**, by moving options to the file browser.
+
 ## 0.10.1
 
 - Simplified the NineSync sidebar by showing sync controls only after import.
