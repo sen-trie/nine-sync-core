@@ -2,6 +2,7 @@ import os
 import re
 
 import bpy
+from bpy.app.translations import pgettext_iface as iface_
 
 from ..common.logger import log
 from ..common.scene_utils import model_key
@@ -166,6 +167,18 @@ def bind_pmx_sdef(root, *, modes=None, source=None):
 # matched and links it to its row. A PMM that uses one PMX twice gets two imports, one
 # per row. Returns (imported names, PMM names whose PMX was not found, failed names).
 def setup_models(settings, project, pmm_path, scale, selected=None, assignments=None):
+    steps = setup_model_steps(settings, project, pmm_path, scale, selected, assignments)
+    while True:
+        try:
+            next(steps)
+        except StopIteration as done:
+            return done.value
+
+
+def setup_model_steps(settings, project, pmm_path, scale, selected=None, assignments=None, *, run=None, preview=None):
+    if run:
+        run.stage = 2
+        yield from run.tick(0.06, iface_("Finding model files"))
     refresh_targets(settings, project, assignments)
     by_key = {model_key(m): m for m in project.models}
     pending = []
@@ -198,12 +211,15 @@ def setup_models(settings, project, pmm_path, scale, selected=None, assignments=
     skinning = []
     if pending:
         imports = ModelImports(path for _, _, path in pending)
-    for item, model, path in pending:
+    for index, (item, model, path) in enumerate(pending):
+        if run:
+            detail = iface_("Model %d of %d: %s") % (index + 1, len(pending), item.pmm_name)
+            yield from run.tick(0.08 + 0.62 * index / len(pending), detail)
         try:
             stamp = file_stamp(path)
         except OSError:
             stamp = None
-        with imports.model(path):
+        with imports.model(path, preview):
             root = import_pmx(path, scale)
         if root is None:
             failed.append(item.pmm_name)
@@ -216,7 +232,14 @@ def setup_models(settings, project, pmm_path, scale, selected=None, assignments=
         item.enabled = True
         imported.append(item.pmm_name)
         log.info("project import: imported '%s' from %s at scale %g as '%s'", item.pmm_name, path, scale, root.name)
+    if run:
+        run.stage = 3
+        if not skinning:
+            yield from run.tick(0.70, iface_("No new PMX models"))
     sdef_modes = {}
-    for root, name, source in skinning:
+    for index, (root, name, source) in enumerate(skinning):
+        if run:
+            detail = iface_("Model %d of %d: %s") % (index + 1, len(skinning), name)
+            yield from run.tick(0.70 + 0.08 * index / len(skinning), detail)
         bind_pmx_sdef(root, modes=sdef_modes, source=source)
     return imported, missing, failed

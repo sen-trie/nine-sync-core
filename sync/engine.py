@@ -58,6 +58,8 @@ class SyncRun:
         self.keys = 0
         self.hook_failed = 0
         self.hook_warnings = []
+        self.stage = 0  # Standalone sync has no project import stages.
+        self.setup_changed = False
 
     # Hands control back to the caller, then honours a cancel made meanwhile.
     def tick(self, fraction, text):
@@ -195,9 +197,11 @@ def apply_entry(run, entry, row, model, settings, bone_maps=None):
 # Full sync as a series of steps. Each yield is a (fraction, stage) pair and a point
 # where the caller may redraw or cancel. Order matters: models, camera and light, FX
 # hooks (accessories), then audio.
-def sync_steps(scene, run):
+def sync_steps(scene, run, *, path=None, prepare=None):
     settings = scene.mmd_bridge
-    path = bpy.path.abspath(settings.filepath)
+    path = path or bpy.path.abspath(settings.filepath)
+    if prepare:
+        run.stage = 1
     log.info("sync start: %s", path)
     sweep_stale_temp()
     yield from run.tick(0.02, iface_("Reading PMM"))
@@ -217,6 +221,11 @@ def sync_steps(scene, run):
         for warning in project.diagnostics:
             log.warning("%s", warning)
     run.total = len(project.models)
+    if prepare:
+        # Keep the reviewed snapshot through setup and sync, before retiming.
+        yield from prepare(scene, project, path, run)
+        run.stage = 4
+        yield from run.tick(0.0, iface_("Preparing animation"))
     settings.pmm_accessory_count = len(project.accessories)
     factor = retime_factor(scene, settings)
     if factor != 1.0:
@@ -276,6 +285,8 @@ def sync_steps(scene, run):
             "Accessories detected: %d. Install NineSync FX to import accessories and effects.",
             len(project.accessories),
         )
+    if prepare:
+        run.stage = 5
     yield from run.tick(0.88, iface_("Running add-on hooks"))
     context = hook_context(scene, project, path, settings, run)
     with phase("hooks"):
@@ -325,10 +336,10 @@ def status_line(run):
 # One sync, advanced a step at a time, so a modal operator and a plain call share every
 # outcome path. Any failure becomes a status message instead of an exception.
 class SyncDriver:
-    def __init__(self, scene, force=False, force_keys=()):
+    def __init__(self, scene, force=False, force_keys=(), *, path=None, prepare=None):
         self.scene = scene
         self.run = SyncRun(force, force_keys)
-        self.steps = sync_steps(scene, self.run)
+        self.steps = sync_steps(scene, self.run, path=path, prepare=prepare)
         self.progress = SyncProgress()
         self.ok = False
         self.closed = False
@@ -349,7 +360,10 @@ class SyncDriver:
         except SyncCancelled:
             self.outcome = "cancelled"
             done = self.run.synced + self.run.skipped
-            settings.status = rpt_("Cancelled after %d of %d model(s)") % (done, self.run.total)
+            if self.run.stage:
+                settings.status = rpt_("Project import cancelled at stage %d of 5") % self.run.stage
+            else:
+                settings.status = rpt_("Cancelled after %d of %d model(s)") % (done, self.run.total)
             log.info("sync cancelled after %d model(s)", done)
             restore_scene_frame(self.scene, self.scene.frame_current, self.scene.frame_subframe)
         except (PmmError, OSError) as error:
@@ -359,10 +373,20 @@ class SyncDriver:
             log.error("sync failed: %s\n%s", error, traceback.format_exc())
             settings.status = rpt_("Sync failed: %s") % error
         else:
-            self.progress.update(fraction, text)
-            settings.status = text
+            # Reserve the first 78% for reading, model import and skinning.
+            # Remap the existing sync ticks without changing standalone sync.
+            if self.run.stage == 4:
+                fraction = 0.78 + 0.12 * fraction / 0.88
+            elif self.run.stage == 5:
+                fraction = 0.90 + 0.10 * (fraction - 0.88) / 0.12
+            self.progress.update(fraction, text, self.run.stage)
+            # Reading a new file still belongs to the import progress bar.
+            # Don't save those messages as the previous project's status.
+            if not self.run.stage or self.run.setup_changed:
+                settings.status = text
             redraw_all()
             return True
+        self.status = settings.status
         self.close()
         return False
 

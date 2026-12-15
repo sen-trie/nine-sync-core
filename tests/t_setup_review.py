@@ -71,6 +71,59 @@ with patch.object(core.sync.setup, "import_pmx") as importer:
     core.sync.setup.setup_models(scene.mmd_bridge, project, path, 1.0, set())
     checks.check("excluded models stay disabled", not importer.called and not any(t.enabled for t in scene.mmd_bridge.targets))
 
+# Exercise the same driver as popup confirmation, without requiring MMD Tools.
+engine = core.sync.engine
+progress = core.sync.progress
+
+
+def prepare(scene, project, path, run):
+    yield from core.sync.setup.setup_model_steps(scene.mmd_bridge, project, path, 1.0, set(), run=run)
+
+
+settings.filepath = path
+driver = engine.SyncDriver(scene, path=path, prepare=prepare)
+stages = []
+fractions = []
+with patch.object(engine, "import_scene_elements", return_value=0):
+    while driver.step():
+        state = progress.progress_state()
+        stages.append(state["stage"])
+        fractions.append(state["fraction"])
+checks.check("all five import stages in order", driver.ok and list(dict.fromkeys(stages)) ==
+             [progress.stage_label(i) for i in range(1, 6)], settings.status)
+checks.check("one continuous import bar", fractions == sorted(fractions) and not progress.progress_state()["active"])
+
+driver = engine.SyncDriver(scene, path=path, prepare=prepare)
+with patch.object(core.sync.setup, "refresh_targets") as refresh:
+    while driver.step():
+        if driver.run.stage == 2:
+            driver.cancel()
+    checks.check("cancel before model setup", driver.outcome == "cancelled" and not refresh.called)
+checks.check("cancel releases import bar", not engine.sync_running() and not progress.progress_state()["stage"])
+
+setup_props = bpy.ops.ninesync.one_click_setup.get_rna_type().properties
+checks.check("all import entry points share the full filter and blank filename",
+             setup_props["filter_glob"].default == "*.pmm;*.mmdxproj;*.nmm;*.nma"
+             and not setup_props["filepath"].default and "browse_pmm" not in setup_props)
+menu = Mock()
+ui.draw_project_import(menu, bpy.context)
+menu.layout.operator.assert_called_once_with("ninesync.one_click_setup", text="MikuMikuDance Project (.pmm)", icon="SCENE_DATA")
+picker = SimpleNamespace(filepath="", execute=Mock(), layout=Mock(), reviewed="")
+context = SimpleNamespace(scene=scene, window_manager=Mock(), space_data=SimpleNamespace(type="FILE_BROWSER"))
+setup = core.ui.operators.NINESYNC_OT_one_click_setup
+setup.invoke(picker, context, None)
+checks.check("a linked scene opens the picker with no filename", context.window_manager.fileselect_add.called
+             and not os.path.basename(picker.filepath) and not picker.execute.called)
+setup.cancel(picker, context)
+checks.check("closing the picker needs no sync timer", not context.window_manager.event_timer_remove.called)
+setup.draw(picker, context)
+labels = [call.kwargs["text"] for call in picker.layout.column.return_value.label.call_args_list]
+checks.check("picker lists all four applications",
+             all(any(app in label for label in labels) for app in ("MikuMikuDance", "MikuMikuStudio", "MMDX12", "nanoem")))
+picker.filepath = path
+setup.invoke(picker, context, None)
+checks.check("a dropped project goes directly to review", picker.execute.called)
+
 if folder:
     fx = load("ninesync_fx")
     fx.register()

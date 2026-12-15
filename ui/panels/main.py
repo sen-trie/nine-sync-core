@@ -69,6 +69,14 @@ class MMDBRIDGE_PT_main(Panel):
         if not mmd_tools_available():
             return
         running = sync_running()
+        if running:
+            state = progress_state()
+            if state["stage"]:
+                layout.label(text=state["stage"], translate=False)
+                layout.progress(factor=state["fraction"], type="BAR", text=f'{state["fraction"]:.0%}')
+                draw_wrapped(layout, state["text"])
+                layout.label(text="Esc to cancel", icon="INFO")
+                return
         if settings.filepath:
             layout.label(text="Source PMM:")
             layout.prop(settings, "filepath", text="")

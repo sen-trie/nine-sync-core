@@ -382,9 +382,9 @@ class SetupChoices(ImportOptions):
                 info = self.layout.column(align=True)
                 info.label(text="Supported Projects", icon="INFO")
                 info.label(text="• MikuMikuDance (.pmm)")
-                if not self.browse_pmm:
-                    info.label(text="• MMDX12 Studio (.mmdxproj)")
-                    info.label(text="• nanoem (.nmm, .nma)")
+                info.label(text="• MikuMikuStudio (.pmm)")
+                info.label(text="• MMDX12 Studio (.mmdxproj)")
+                info.label(text="• nanoem (.nmm, .nma)")
             return
         layout = self.layout
         header = layout.column(align=True)
@@ -488,8 +488,7 @@ class SetupChoices(ImportOptions):
 
 
 def draw_project_import(self, context):
-    op = self.layout.operator("ninesync.one_click_setup", text="MikuMikuDance Project (.pmm)", icon="SCENE_DATA")
-    op.browse_pmm = True
+    self.layout.operator("ninesync.one_click_setup", text="MikuMikuDance Project (.pmm)", icon="SCENE_DATA")
 
 
 def menu_import_project(self, context):

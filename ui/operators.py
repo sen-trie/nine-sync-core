@@ -18,11 +18,12 @@ from ..sync.analysis import analyze, clear_analysis
 from ..sync.engine import SyncDriver, sync_running
 from ..sync.mmd_tools_link import mmd_tools_available, mmd_tools_notice, mmd_tools_status
 from ..sync.project_export import create_pmm, refresh_export_items
+from ..sync.progress import preview_model
 from ..sync.rigs import ensure_camera_rig
 from ..sync.report import build_report
 from ..sync.root_motion import convert_root_motion
 from ..sync.scale import current_scale
-from ..sync.setup import setup_models
+from ..sync.setup import setup_model_steps
 from ..sync.targets import refresh_targets
 from .setup_review import SetupChoices, copy_options, fx_provider, review_token, rig_kind, selected
 from .helpers import draw_wrapped
@@ -32,9 +33,59 @@ from .properties import ExportOptions
 from .relink import refuse_if_outdated
 
 
+class DriverOperator:
+    # FINISHED whenever the scene may have changed, so the undo step is pushed for a
+    # failed or cancelled sync that imported part of the models too.
+    def conclude(self, context, driver):
+        status = driver.status
+        run = driver.run
+        changed = run.setup_changed or run.imported or run.synced or run.failed
+        if driver.outcome == "cancelled":
+            self.report({"WARNING"}, rpt_(status))
+        elif driver.ok and run.hook_failed:
+            self.report({"WARNING"}, rpt_(status))
+        else:
+            self.report({"INFO"} if driver.ok else {"ERROR"}, rpt_(status))
+        return {"FINISHED"} if driver.ok or changed else {"CANCELLED"}
+
+    def drive(self, context, driver, interactive):
+        if not interactive:
+            try:
+                while driver.step():
+                    pass
+            finally:
+                driver.close()
+            return self.conclude(context, driver)
+
+        self._driver = driver
+        manager = context.window_manager
+        self._timer = manager.event_timer_add(0.01, window=context.window)
+        manager.modal_handler_add(self)
+        return {"RUNNING_MODAL"}
+
+    def modal(self, context, event):
+        if event.type == "ESC" and event.value == "PRESS":
+            self._driver.cancel()
+        elif event.type == "TIMER":
+            if not self._driver.step():
+                self.release(context)
+                return self.conclude(context, self._driver)
+        return {"RUNNING_MODAL"}
+
+    def cancel(self, context):
+        # Blender also cancels the file picker before the sync driver exists.
+        if not hasattr(self, "_driver"):
+            return
+        self.release(context)
+        self._driver.close()
+
+    def release(self, context):
+        context.window_manager.event_timer_remove(self._timer)
+
+
 # UNDO makes each sync one undo step. REGISTER is left out on purpose: the redo panel
 # would re-run a whole blocking sync on every option tweak.
-class MMDBRIDGE_OT_sync_now(Operator):
+class MMDBRIDGE_OT_sync_now(DriverOperator, Operator):
     bl_idname = "ninesync.sync_now"
     bl_label = "Sync Now"
     bl_description = "Sync the selected models from the PMM. Unchanged models are skipped. Esc cancels between models; Ctrl+Z undoes the whole sync"
@@ -75,58 +126,15 @@ class MMDBRIDGE_OT_sync_now(Operator):
     def force_keys(self):
         return (self.force_key,) if self.force_key else ()
 
-    # FINISHED whenever the scene may have changed, so the undo step is pushed for a
-    # failed or cancelled sync that imported part of the models too.
-    def conclude(self, context, driver):
-        status = context.scene.mmd_bridge.status
-        run = driver.run
-        changed = run.imported or run.synced or run.failed
-        if driver.outcome == "cancelled":
-            self.report({"WARNING"}, rpt_(status))
-        elif driver.ok and run.hook_failed:
-            self.report({"WARNING"}, rpt_(status))
-        else:
-            self.report({"INFO"} if driver.ok else {"ERROR"}, rpt_(status))
-        return {"FINISHED"} if driver.ok or changed else {"CANCELLED"}
-
-    # Blocking path for scripts and background mode, where no event loop can tick.
     def execute(self, context):
         if not self.ready(context):
             return {"CANCELLED"}
-        driver = SyncDriver(context.scene, self.force, self.force_keys())
-        try:
-            while driver.step():
-                pass
-        finally:
-            driver.close()
-        return self.conclude(context, driver)
+        return self.drive(context, SyncDriver(context.scene, self.force, self.force_keys()), False)
 
-    # One work unit per timer tick, so Blender redraws the progress between models and
-    # Esc is heard. Everything stays on the main thread.
     def invoke(self, context, event):
         if not self.ready(context):
             return {"CANCELLED"}
-        self._driver = SyncDriver(context.scene, self.force, self.force_keys())
-        manager = context.window_manager
-        self._timer = manager.event_timer_add(0.01, window=context.window)
-        manager.modal_handler_add(self)
-        return {"RUNNING_MODAL"}
-
-    def modal(self, context, event):
-        if event.type == "ESC" and event.value == "PRESS":
-            self._driver.cancel()
-        elif event.type == "TIMER":
-            if not self._driver.step():
-                self.release(context)
-                return self.conclude(context, self._driver)
-        return {"RUNNING_MODAL"}
-
-    def cancel(self, context):
-        self.release(context)
-        self._driver.close()
-
-    def release(self, context):
-        context.window_manager.event_timer_remove(self._timer)
+        return self.drive(context, SyncDriver(context.scene, self.force, self.force_keys()), True)
 
 
 # The model import scale. With Sync Camera on it is always 1.0, the
@@ -142,13 +150,12 @@ def setup_scale(settings):
     return settings.scale
 
 
-class NINESYNC_OT_one_click_setup(SetupChoices, Operator):
+class NINESYNC_OT_one_click_setup(SetupChoices, DriverOperator, Operator):
     bl_idname = "ninesync.one_click_setup"
     bl_label = "Import Project"
-    bl_description = "Review the PMM, import selected models with mmd_tools, link them and sync. Imports at scale 1.0 while Sync Camera is on, so the camera matches MMD; otherwise at the import scale. Accessories and effects follow when NineSync: FX is installed"
+    bl_description = "Review an MMD, MikuMikuStudio, MMDX12 Studio or nanoem project and import selected models with mmd_tools. Imports at scale 1.0 while Sync Camera is on. Accessories and effects require NineSync FX"
     bl_options = {"UNDO"}
 
-    browse_pmm: BoolProperty(options={"HIDDEN", "SKIP_SAVE"})
     filepath: StringProperty(subtype="FILE_PATH", options={"SKIP_SAVE"})
     filter_glob: StringProperty(default=PROJECT_GLOB, options={"HIDDEN", "SKIP_SAVE"})
 
@@ -159,70 +166,80 @@ class NINESYNC_OT_one_click_setup(SetupChoices, Operator):
     def invoke(self, context, event):
         if refuse_if_outdated(self, context):
             return {"CANCELLED"}
-        # A viewport drop supplies its own path, even in an already linked scene.
-        path = bpy.path.abspath(self.filepath or context.scene.mmd_bridge.filepath)
+        # Only a drop or an explicit path bypasses the shared project picker.
         self._interactive = True
-        if self.browse_pmm:
-            self.filter_glob = "*.pmm"
-        elif os.path.isfile(path):
-            self.filepath = path
+        if self.filepath and os.path.isfile(bpy.path.abspath(self.filepath)):
             return self.execute(context)
-        self.filepath = (self.filepath if self.browse_pmm else path) or "project.pmm"
+        # Blender otherwise pre-fills the import field with the .blend filename.
+        folder = os.path.dirname(bpy.data.filepath) or os.path.expanduser("~")
+        self.filepath = os.path.join(folder, "")
         context.window_manager.fileselect_add(self)
         return {"RUNNING_MODAL"}
 
     def execute(self, context):
         if refuse_if_outdated(self, context):
             return {"CANCELLED"}
-        settings = context.scene.mmd_bridge
-        path = bpy.path.abspath(self.filepath or settings.filepath)
-        allowed = (".pmm",) if self.browse_pmm else PROJECT_EXTENSIONS
-        if not path.lower().endswith(allowed):
-            self.report({"ERROR"}, "Choose a project file ending in " + ", ".join(allowed))
+        interactive = getattr(self, "_interactive", False)
+        path = self.filepath
+        if not path and not interactive:
+            path = context.scene.mmd_bridge.filepath
+        path = bpy.path.abspath(path)
+        if not path.lower().endswith(PROJECT_EXTENSIONS):
+            self.report({"ERROR"}, "Choose a project file ending in " + ", ".join(PROJECT_EXTENSIONS))
             return {"CANCELLED"}
         if not os.path.isfile(path):
             self.report({"ERROR"}, "Project file not found")
             return {"CANCELLED"}
-        try:
-            stamp = os.stat(path).st_mtime_ns
-            project = read_project_file(path)
-        except (OSError, PmmError) as error:
-            self.report({"ERROR"}, str(error))
-            log.error("project import failed: %s", error)
-            return {"CANCELLED"}
+        if interactive and not self.reviewed:
+            try:
+                stamp = os.stat(path).st_mtime_ns
+                project = read_project_file(path)
+            except (OSError, PmmError) as error:
+                self.report({"ERROR"}, str(error))
+                log.error("project import failed: %s", error)
+                return {"CANCELLED"}
+            return self.review(context, project, path, stamp)
+
+        # The popup confirms with EXEC_DEFAULT on a new operator. Scripts
+        # without a review and background jobs still finish in one call.
+        driver = SyncDriver(context.scene, path=path, prepare=self.prepare)
+        return self.drive(context, driver, bool(self.reviewed) and not bpy.app.background)
+
+    def prepare(self, scene, project, path, run):
+        settings = scene.mmd_bridge
         choices = None
         assignments = {}
         if self.reviewed:
             provider = fx_provider()
-            if self.reviewed != review_token(stamp, provider):
-                self.report({"WARNING"}, "Project or FX changed. Open Import Project again.")
-                return {"CANCELLED"}
+            if self.reviewed != review_token(os.stat(path).st_mtime_ns, provider):
+                raise PmmError(rpt_("Project or FX changed. Open Import Project again."))
             choices = selected(self.models)
             for item in self.models:
                 if item.key not in choices:
                     continue
-                root = context.scene.objects.get(item.rig_name) if item.source == "RIG" else None
-                if item.source == "RIG" and not rig_kind(root, context.scene):
-                    self.report({"WARNING"}, "The selected rig is no longer available. Open Import Project again.")
-                    return {"CANCELLED"}
+                root = scene.objects.get(item.rig_name) if item.source == "RIG" else None
+                if item.source == "RIG" and not rig_kind(root, scene):
+                    raise PmmError(rpt_("The selected rig is no longer available. Open Import Project again."))
                 if root is not None and root in assignments.values():
-                    self.report({"WARNING"}, "Select a different rig for each model.")
-                    return {"CANCELLED"}
+                    raise PmmError(rpt_("Select a different rig for each model."))
                 assignments[item.key] = root
+        run.setup_changed = True
+        if self.reviewed:
             if provider:
-                provider.apply_selection(context.scene, project, selected(self.accessories), selected(self.effects))
+                provider.apply_selection(scene, project, selected(self.accessories), selected(self.effects))
             settings.sync_camera = self.sync_camera
             settings.sync_light = self.sync_light
             settings.sync_audio = self.sync_audio
             copy_options(self, settings)
-        elif getattr(self, "_interactive", False):
-            return self.review(context, project, path, stamp)
         log.info("Importing project %s", path)
         if os.path.normcase(bpy.path.abspath(settings.filepath)) != os.path.normcase(path):
             settings.filepath = path
         scale = setup_scale(settings)
         settings.scale = scale
-        imported, missing, failed = setup_models(settings, project, path, scale, choices, assignments)
+        imported, missing, failed = yield from setup_model_steps(
+            settings, project, path, scale, choices, assignments, run=run,
+            preview=preview_model if self.reviewed and not bpy.app.background else None,
+        )
         others = sorted(
             t.target.name
             for t in settings.targets
@@ -246,14 +263,11 @@ class NINESYNC_OT_one_click_setup(SetupChoices, Operator):
             self.report({"WARNING"}, rpt_("PMX not found for: %s") % ", ".join(missing))
         if failed:
             self.report({"WARNING"}, rpt_("mmd_tools could not import: %s") % ", ".join(failed))
-        bpy.ops.ninesync.sync_now("EXEC_DEFAULT" if bpy.app.background else "INVOKE_DEFAULT")
-        redraw_all()
-        return {"FINISHED"}
 
 
 class NINESYNC_FH_project(bpy.types.FileHandler):
     bl_idname = "NINESYNC_FH_project"
-    bl_label = "NineSync Project"
+    bl_label = "MikuMikuDance Project (.pmm)"
     bl_import_operator = NINESYNC_OT_one_click_setup.bl_idname
     bl_file_extensions = ";".join(PROJECT_EXTENSIONS)
 

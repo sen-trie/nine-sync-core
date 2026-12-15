@@ -1,8 +1,10 @@
 import importlib
+import logging
 import math
 import os
 import sys
 import types
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from support import Checks, load, stage
@@ -264,5 +266,169 @@ after_tail = (tuple(curve.keyframe_points[-2].handle_right), tuple(curve.keyfram
 checks.check("twist fitting preserves handles on adjacent segments", before_tail == after_tail, after_tail)
 
 del bpy.types.Action.fcurves
+
+uv = importlib.import_module("ninesync.sync.uv_morphs")
+
+# One pass over the deform weights, faces found with numpy.
+bpy.ops.mesh.primitive_grid_add(x_subdivisions=6, y_subdivisions=6)
+grid = bpy.context.object
+plus = grid.vertex_groups.new(name="UV_eye+X")
+minus = grid.vertex_groups.new(name="UV_eye-Y")
+other = grid.vertex_groups.new(name="UV_mouth+Y")
+plus.add([0, 1, 2], 0.5, "REPLACE")
+minus.add([2, 3], 0.25, "REPLACE")
+other.add([30], 1.0, "REPLACE")
+morphs = {
+    "eye": types.SimpleNamespace(name="eye", data_type="VERTEX_GROUP", vertex_group_scale=2.0),
+    "mouth": types.SimpleNamespace(name="mouth", data_type="VERTEX_GROUP", vertex_group_scale=1.0),
+}
+maps = uv.uv_offset_maps(grid, morphs)
+checks.check("one-pass UV offsets", maps["eye"] == {0: [1.0, 0, 0, 0], 1: [1.0, 0, 0, 0], 2: [1.0, -0.5, 0, 0], 3: [0, -0.5, 0, 0]} and maps["mouth"] == {30: [0, 1.0, 0, 0]}, maps)
+grid.data.polygons[0].material_index = 1
+table = uv.face_table(grid.data)
+expected = {p.material_index for p in grid.data.polygons if set(p.vertices) & {0, 30}}
+checks.check("faces on the vertices found", uv.touched_material_indices(table, [0, 30], len(grid.data.vertices)) == expected, expected)
+checks.check("no vertices, no faces", uv.touched_material_indices(table, [], len(grid.data.vertices)) == set())
+
+operators = importlib.import_module("ninesync.ui.operators")
+
+# A sync is one undo step.
+checks.check("Sync Now pushes an undo step", "UNDO" in operators.MMDBRIDGE_OT_sync_now.bl_options)
+
+# An importer exception leaves the user's subframe and logging intact.
+link = importlib.import_module("ninesync.sync.mmd_tools_link")
+frames = importlib.import_module("ninesync.sync.frames")
+seen = []
+
+
+class FailingImporter:
+    def __init__(self, filepath):
+        seen.append((scene.frame_current, scene.frame_subframe, frames.internal_frames_active()))
+
+    def assign(self, obj):
+        raise RuntimeError("test assignment failure")
+
+
+original_modules = link.mmd_tools_modules
+logger = logging.getLogger()
+original_logging = (logger.level, list(logger.handlers))
+link.mmd_tools_modules = lambda: (
+    types.SimpleNamespace(VMDImporter=FailingImporter),
+    None,
+    types.SimpleNamespace(makePmxBoneMap=None),
+)
+try:
+    for frame in (8, -8):
+        scene.frame_set(frame, subframe=0.5)
+        saved_frame = (scene.frame_current, scene.frame_subframe)
+        try:
+            link.run_importer("unused.vmd", 1.0, [grid], "grid", False)
+        except RuntimeError as error:
+            checks.check("importer assignment error is propagated", str(error) == "test assignment failure")
+        checks.check(f"importer restores the subframe around {frame} on error",
+                     (scene.frame_current, scene.frame_subframe) == saved_frame and not frames.internal_frames_active())
+finally:
+    link.mmd_tools_modules = original_modules
+checks.check("importer uses internal frame zero", seen == [(0, 0.0, True)] * 2, seen)
+checks.check("importer restores logging on error", (logger.level, logger.handlers) == original_logging)
+
+grants = importlib.import_module("ninesync.sync.rigging.grants")
+layer = bpy.context.view_layer
+active_before = layer.objects.active
+selected_before = list(bpy.context.selected_objects)
+grant_rigs = []
+for rig_index in range(2):
+    data = bpy.data.armatures.new(f"Grant Batch {rig_index}")
+    rig = bpy.data.objects.new(data.name, data)
+    bpy.context.scene.collection.objects.link(rig)
+    rig.select_set(True)
+    layer.objects.active = rig
+    bpy.ops.object.mode_set(mode="EDIT")
+    for index in range(18):
+        bone = data.edit_bones.new(f"Grant {index}")
+        bone.head = (index, 0, 0)
+        bone.tail = (index, 0, 1)
+    source = data.edit_bones.new("Source")
+    source.tail = (0, 0, 2)
+    bpy.ops.object.mode_set(mode="OBJECT")
+    for index, bone in enumerate(rig.pose.bones[:-1]):
+        old = bone.constraints.new("TRANSFORM", name=grants.GRANT_ROTATION)
+        old.target = rig
+        old.subtarget = "Source"
+        old.map_from = "ROTATION"
+        old.from_rotation_mode = "ZYX"
+        old.mute = index % 2 == 0
+    rig.pose.bones["Grant 17"].constraints.new("LIMIT_ROTATION", name="Artist Limit")
+    rig.select_set(False)
+    grant_rigs.append(rig)
+layer.objects.active = active_before
+for obj in selected_before:
+    obj.select_set(True)
+
+
+def batch_grant_state():
+    return [tuple((c.name, c.type, c.target, c.subtarget, c.mute, c.from_rotation_mode)
+                  for c in bone.constraints if c.type == "TRANSFORM")
+            for rig in grant_rigs for bone in rig.pose.bones]
+
+
+def synthetic_grants(rig):
+    return ((bone, 0.4) for bone in rig.pose.bones[:-1])
+
+
+unmodified_grants = batch_grant_state()
+with patch.object(grants, "partial_grants", synthetic_grants):
+    configure_grant = grants.configure_rotation_grant
+
+    def fail_second_grant(grant, old, share):
+        if grant == grant_rigs[0].pose.bones[1].constraints.get(grants.GRANT_ROTATION):
+            raise RuntimeError("injected grant assignment failure")
+        configure_grant(grant, old, share)
+
+    with patch.object(grants, "configure_rotation_grant", fail_second_grant):
+        grants.batch_partial_grants(grant_rigs)
+    checks.check("failed grant batch restores the original TRANSFORM constraints", batch_grant_state() == unmodified_grants)
+    grants.batch_partial_grants(grant_rigs)
+
+def batch_grant_matches(rig, index, bone):
+    grant, = bone.constraints
+    return (grant.name == grants.GRANT_ROTATION and grant.type == "COPY_ROTATION" and grant.target == rig
+            and grant.subtarget == "Source" and grant.mute == (index % 2 == 0)
+            and grant.target_space == grant.owner_space == "LOCAL" and grant.mix_mode == "AFTER"
+            and abs(grant.influence - 0.4) < 1e-6)
+
+
+checks.check("batched grants retain binding, mute and local rotation",
+             all(batch_grant_matches(rig, index, bone) for rig in grant_rigs
+                 for index, bone in enumerate(rig.pose.bones[:17])))
+checks.check("multi-constraint stacks stay out of the batch", all(
+    [c.name for c in rig.pose.bones["Grant 17"].constraints] == [grants.GRANT_ROTATION, "Artist Limit"]
+    for rig in grant_rigs))
+checks.check("grant batch preserves object mode, selection and active object",
+             bpy.context.mode == "OBJECT" and layer.objects.active == active_before
+             and list(bpy.context.selected_objects) == selected_before)
+checks.check("grant batch cleans up the detached backup", bpy.data.objects.get("NineSync Grant Backup") is None)
+
+# Simulate MMD Tools' controller tags without installing it in this test profile.
+with patch.object(bpy.types.Object, "mmd_type", property(lambda obj: obj.get("rig_kind")), create=True):
+    other = bpy.data.scenes.new("Other rig scene")
+    for kind, data in (("CAMERA", bpy.data.cameras.new("Test camera")),
+                       ("LIGHT", bpy.data.lights.new("Test light", "SUN"))):
+        root = bpy.data.objects.new("Controller " + kind, None)
+        root["rig_kind"] = kind
+        target = bpy.data.objects.new("Synced " + kind, data)
+        prop = bpy.data.objects.new("User prop " + kind, None)
+        for obj in (root, target, prop):
+            scene.collection.objects.link(obj)
+        target.parent = root
+        prop.parent = target
+        other.collection.objects.link(target)
+        checks.check(kind + " shared with another scene is protected",
+                     not core.sync.rigs.remove_rig(scene, root) and target.name in other.objects)
+        other.collection.objects.unlink(target)
+        checks.check(kind + " cleanup keeps unrelated children",
+                     core.sync.rigs.remove_rig(scene, root) and prop.name in scene.objects and prop.parent is None
+                     and "Synced " + kind not in scene.objects)
+
 core.unregister()
 checks.finish()
