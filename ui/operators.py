@@ -28,6 +28,7 @@ from .setup_review import SetupChoices, copy_options, fx_provider, review_token,
 from .helpers import draw_wrapped
 from .panels.preview import draw_preview
 from .preferences import addon_preferences, apply_import_scale
+from .properties import ExportOptions
 from .relink import refuse_if_outdated
 
 
@@ -609,13 +610,26 @@ class NINESYNC_OT_convert_root_motion(Operator):
         return {"FINISHED"}
 
 
-class NINESYNC_OT_create_pmm(Operator):
+class NINESYNC_OT_create_pmm(ExportOptions, Operator):
     bl_idname = "ninesync.create_pmm"
     bl_label = "Create PMM"
     bl_description = "Write an MMD project with the checked models, the chosen camera and optionally the existing animation. Reads the scene only; Link to Syncer also sets it as the Syncer's PMM so MMD changes can be synced back"
 
     filepath: StringProperty(subtype="FILE_PATH")
     filter_glob: StringProperty(default="*.pmm", options={"HIDDEN"})
+
+    def draw(self, context):
+        layout = self.layout
+        layout.use_property_split = False
+        layout.use_property_decorate = False
+        layout.prop(self, "export_animation")
+        animation = layout.column(align=True)
+        animation.enabled = self.export_animation
+        for name in ("export_bones", "export_morphs", "export_visibility", "export_markers", "export_initial_keys"):
+            animation.prop(self, name)
+        layout.separator()
+        layout.prop(self, "export_mmd_labels")
+        layout.prop(self, "export_link_syncer")
 
     @classmethod
     def poll(cls, context):
@@ -625,6 +639,9 @@ class NINESYNC_OT_create_pmm(Operator):
         if refuse_if_outdated(self, context):
             return {"CANCELLED"}
         settings = context.scene.mmd_bridge
+        for name in ExportOptions.__annotations__:
+            if not self.properties.is_property_set(name, ghost=False):
+                setattr(self, name, getattr(settings, name))
         self.filepath = bpy.path.abspath(settings.export_path) or (
             os.path.splitext(bpy.data.filepath)[0] + ".pmm"
             if bpy.data.filepath
@@ -640,6 +657,11 @@ class NINESYNC_OT_create_pmm(Operator):
         path = bpy.path.abspath(self.filepath)
         if not path.lower().endswith(".pmm"):
             path += ".pmm"
+        # File browser edits stay local until confirmation. Direct calls can
+        # override individual options and inherit the rest from the scene.
+        for name in ExportOptions.__annotations__:
+            if self.properties.is_property_set(name, ghost=False):
+                setattr(settings, name, getattr(self, name))
         try:
             models, camera_keys, props, warnings = create_pmm(context.scene, settings, path)
         except (OSError, PmmError) as error:

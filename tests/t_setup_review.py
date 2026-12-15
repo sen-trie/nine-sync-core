@@ -1,10 +1,10 @@
-"""PMM import review, with Core alone and optional FX integration."""
+"""PMM export options and import review, with Core alone and optional FX integration."""
 import os
 import sys
 import tempfile
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import bpy
 
@@ -31,6 +31,32 @@ stage("ninesync", *(["ninesync_fx"] if folder else []))
 core = load("ninesync")
 core.register()
 scene = bpy.context.scene
+settings = scene.mmd_bridge
+options = core.ui.properties.ExportOptions.__annotations__
+properties = bpy.ops.ninesync.create_pmm.get_rna_type().properties
+checks.check("Create PMM exposes all export options", all(name in properties for name in options))
+layout = Mock()
+op = SimpleNamespace(layout=layout, export_animation=False)
+core.ui.operators.NINESYNC_OT_create_pmm.draw(op, bpy.context)
+animation = layout.column.return_value
+drawn = {call.args[1] for group in (layout, animation) for call in group.prop.call_args_list}
+checks.check("file browser shows all export options", drawn == set(options))
+checks.check("animation off disables only animation channels", animation.enabled is False and
+             {call.args[1] for call in layout.prop.call_args_list} ==
+             {"export_animation", "export_mmd_labels", "export_link_syncer"})
+settings.export_bones = False
+with tempfile.TemporaryDirectory() as tmp, patch.object(core.ui.operators, "mmd_tools_available", return_value=True):
+    output = Path(tmp) / "camera.pmm"
+    scene.timeline_markers.new("Cut", frame=10)
+    result = bpy.ops.ninesync.create_pmm(filepath=str(output), export_animation=False)
+    exported = core.pmm.parse_pmm(output.read_bytes())
+    checks.check("animation off skips markers", result == {"FINISHED"} and not exported.accessories)
+    checks.check("unspecified options retain scene values", not settings.export_bones)
+    result = bpy.ops.ninesync.create_pmm(filepath=str(output), export_animation=True, export_markers=True)
+    exported = core.pmm.parse_pmm(output.read_bytes())
+    checks.check("animation on writes markers", result == {"FINISHED"} and len(exported.accessories) == 1)
+    scene.timeline_markers.clear()
+
 ui = core.ui.setup_review
 path = str(Path(core.__file__).parent / "assets" / "kagamine.pmm")
 project = core.project_readers.read_project_file(path)

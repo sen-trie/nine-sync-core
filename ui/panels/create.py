@@ -31,8 +31,7 @@ class NINESYNC_PT_create(Panel):
             box.alert = True
             draw_wrapped(box, iface_("assets/kagamine.pmm is missing, so Create PMM cannot run."))
         layout.operator("ninesync.spawn_camera", icon="CAMERA_DATA")
-        camera = draw_field(layout, settings, "export_camera_object", "MMD Camera", "CAMERA_DATA")
-        camera.enabled = settings.export_animation
+        draw_field(layout, settings, "export_camera_object", "MMD Camera", "CAMERA_DATA")
         header, box = layout.panel("ninesync_export_models", default_closed=False)
         header.label(text=iface_("MMD Armatures (%d)") % len(settings.export_items))
         header.operator("ninesync.refresh_export", text="", icon="FILE_REFRESH", emboss=False)
@@ -72,18 +71,6 @@ class NINESYNC_PT_create(Panel):
                         split.prop(entry, "color", text="")
             if len(settings.export_props):
                 box.label(text="Written to an accessories folder beside the PMM", icon="INFO")
-        layout.prop(settings, "export_animation", text="Export Animation")
-        row = layout.row(align=True)
-        row.enabled = settings.export_animation
-        row.prop(settings, "export_bones", toggle=True)
-        row.prop(settings, "export_morphs", toggle=True)
-        row.prop(settings, "export_visibility", toggle=True)
-        row = layout.row(align=True)
-        row.enabled = settings.export_animation
-        row.prop(settings, "export_markers", toggle=True)
-        row.prop(settings, "export_initial_keys", toggle=True)
         row = layout.row()
         row.scale_y = 1.5
         row.operator("ninesync.create_pmm", icon="EXPORT")
-        layout.prop(settings, "export_mmd_labels")
-        layout.prop(settings, "export_link_syncer")

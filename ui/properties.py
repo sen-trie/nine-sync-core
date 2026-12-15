@@ -268,7 +268,42 @@ class ImportOptions:
     )
 
 
-class MMDBridgeSettings(ImportOptions, PropertyGroup):
+class ExportOptions:
+    export_link_syncer: BoolProperty(
+        name="Link to Syncer",
+        description="Set the new PMM as the Syncer's PMM and map its models to these objects. Off leaves the .blend exactly as it is",
+        default=False,
+    )
+    export_mmd_labels: BoolProperty(
+        name="Clean MMD Labels",
+        description="Write a copy of each PMX to a models folder beside the PMM with English names, so MMD shows no Null_xx or garbled rows, and with keyed hidden bones unhidden so they play. The original PMX is not touched",
+        default=True,
+    )
+    export_animation: BoolProperty(
+        name="Export Animation",
+        description="Write the animation Blender already has into the project. Off creates the models and camera at their initial pose",
+        default=True,
+    )
+    export_bones: BoolProperty(name="Bones", default=True)
+    export_morphs: BoolProperty(name="Morphs", default=True)
+    export_visibility: BoolProperty(
+        name="Visibility",
+        description="Hide the model in MMD where all of its meshes are hidden in Blender (Disable in Viewports or in Renders), keyed or not",
+        default=True,
+    )
+    export_initial_keys: BoolProperty(
+        name="Initial Keys",
+        description="Write the current pose of everything that has no keyframes (camera, bones, morphs) as its frame 0 key, so a camera moved or a model posed without keying still reaches MMD. The scene is not changed",
+        default=True,
+    )
+    export_markers: BoolProperty(
+        name="Markers",
+        description="Write the timeline markers as keyframes on a hidden 'Markers' accessory, at MMD's 30 fps frames. MMD has no markers of its own; Sync does not read them back",
+        default=True,
+    )
+
+
+class MMDBridgeSettings(ImportOptions, ExportOptions, PropertyGroup):
     filepath: StringProperty(name="PMM File", subtype="FILE_PATH")
     status: StringProperty(default="Idle")
     scale_warning_dismissed_for: FloatProperty(default=-1.0)
@@ -306,36 +341,4 @@ class MMDBridgeSettings(ImportOptions, PropertyGroup):
         description="MMD camera rig whose motion is written into the project. Leave empty to keep MMD's default camera",
         type=bpy.types.Object,
         poll=is_mmd_camera,
-    )
-    export_link_syncer: BoolProperty(
-        name="Link to Syncer",
-        description="Set the new PMM as the Syncer's PMM and map its models to these objects. Off leaves the .blend exactly as it is",
-        default=False,
-    )
-    export_mmd_labels: BoolProperty(
-        name="Clean MMD Labels",
-        description="Write a copy of each PMX to a models folder beside the PMM with English names, so MMD shows no Null_xx or garbled rows, and with keyed hidden bones unhidden so they play. The original PMX is not touched",
-        default=True,
-    )
-    export_animation: BoolProperty(
-        name="Export Animation",
-        description="Write the animation Blender already has into the project. Off creates the models and camera at their initial pose",
-        default=True,
-    )
-    export_bones: BoolProperty(name="Bones", default=True)
-    export_morphs: BoolProperty(name="Morphs", default=True)
-    export_visibility: BoolProperty(
-        name="Visibility",
-        description="Hide the model in MMD where all of its meshes are hidden in Blender (Disable in Viewports or in Renders), keyed or not",
-        default=True,
-    )
-    export_initial_keys: BoolProperty(
-        name="Initial Keys",
-        description="Write the current pose of everything that has no keyframes (camera, bones, morphs) as its frame 0 key, so a camera moved or a model posed without keying still reaches MMD. The scene is not changed",
-        default=True,
-    )
-    export_markers: BoolProperty(
-        name="Markers",
-        description="Write the timeline markers as keyframes on a hidden 'Markers' accessory, at MMD's 30 fps frames. MMD has no markers of its own; Sync does not read them back",
-        default=True,
     )

@@ -9,7 +9,7 @@ STAGED = []
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
 SKIP = shutil.ignore_patterns(
-    ".git", ".github", "__pycache__", "*.pyc", "*.blend1", "debug-src", "docs", "tests", "tools"
+    ".git", ".github", ".light-local", "__pycache__", "*.pyc", "*.blend1", "debug-src", "docs", "tests", "tools"
 )
 
 
