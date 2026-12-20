@@ -1,3 +1,5 @@
+from math import isclose
+
 import bpy
 
 from ..common.constants import CAMERA_COLLECTION, LIGHT_COLLECTION, STUDIO_CAMERA_COLLECTION, STUDIO_CAMERA_UID
@@ -43,7 +45,10 @@ def remove_rig(scene, root):
 # Rigs are built for a scale, which is stored on the root; a different current scale
 # means rebuilding.
 def rig_needs_rebuild(root, scale):
-    return abs(float(root.get("mmd_bridge_scale", -1.0)) - scale) > 1e-9
+    # Auto scale comes from a float32 display size, manual scale from a
+    # separate float32 property. Equivalent inputs can differ by a few ulps.
+    return not isclose(float(root.get("mmd_bridge_scale", -1.0)), scale,
+                       rel_tol=1e-6, abs_tol=1e-9)
 
 
 def create_camera_rig(collection, object_name, data_name, scale):
@@ -99,37 +104,44 @@ def ensure_camera_rig(scene, settings, rebuild=True):
     return root, camera
 
 
-# Finds or creates the mmd_tools light rig in the bridge's collection, rebuilding it
-# when the scale changed.
+# Keep the light object and its data stable for external drivers and constraints.
+# MMD Tools applies import scale only to the light controller's transform.
 def ensure_light_rig(scene, settings):
     collection = ensure_collection(scene, LIGHT_COLLECTION)
     root = find_rig_root(collection, "LIGHT")
     scale = current_scale(settings)
-    if root is not None and rig_needs_rebuild(root, scale):
-        log.info(
-            "MMD light rig '%s' was built for a different scale; rebuilding for %.4f",
-            root.name,
-            scale,
-        )
-        if not remove_rig(scene, root):
-            raise RuntimeError("Cannot rebuild a shared light rig")
-        root = None
-    if root is None:
-        light_object = bpy.data.objects.new(
+    light = child_of_type(root, "LIGHT") if root else None
+    if root and (light is None or rig_needs_rebuild(root, scale)):
+        if any(obj.library or obj.override_library or obj.users_scene != (scene,)
+               for obj in (root, light) if obj):
+            raise RuntimeError("Cannot repair or rescale a shared light rig")
+        if rig_needs_rebuild(root, scale):
+            previous = root.get("mmd_bridge_scale", 0.0)
+            if previous > 0:
+                root.scale *= scale / previous
+                root.location *= scale / previous
+            else:
+                root.scale = (10 * scale,) * 3
+                root.location = (0, 0, 11 * scale)
+            root["mmd_bridge_scale"] = scale
+    if light is None:
+        light = bpy.data.objects.new(
             "MMD_Sun_light", bpy.data.lights.new("MMD_Sun", type="SUN")
         )
-        collection.objects.link(light_object)
-        rig = mmd_module("core.light").MMDLight.convertToMMDLight(
-            light_object, scale=current_scale(settings)
-        )
-        root = rig.object()
-        root["mmd_bridge_scale"] = scale
-        log.info(
-            "created MMD light rig '%s' in collection '%s'", root.name, LIGHT_COLLECTION
-        )
+        collection.objects.link(light)
+        rig = mmd_module("core.light").MMDLight.convertToMMDLight(light, scale=scale)
+        created = rig.object()
+        if root is None:
+            root = created
+            root["mmd_bridge_scale"] = scale
+        else:
+            # Keep the existing controller, including artist keys and children.
+            light.parent = root
+            for constraint in light.constraints:
+                if getattr(constraint, "target", None) == created:
+                    constraint.target = root
+            bpy.data.objects.remove(created, do_unlink=True)
+        log.info("created MMD sun for rig '%s'", root.name)
     move_to_collection(root, collection)
-    light = child_of_type(root, "LIGHT")
-    if light is None:
-        raise RuntimeError("MMD light rig '%s' has no light child" % root.name)
     move_to_collection(light, collection)
     return root, light

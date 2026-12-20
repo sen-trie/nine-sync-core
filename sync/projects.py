@@ -136,8 +136,43 @@ def _model_parts(root, children):
                     yield part
 
 
+def _project_rigs(scene, index, owners):
+    from ..common.constants import STUDIO_CAMERA_PART
+    from .plan import source_identity
+    from .rigs import studio_camera_rigs
+    from .sync_state import find_scene_rig, output_sources, read_scene_record
+
+    profiles = [(-1, scene.mmd_bridge), *enumerate(scene.ninesync_projects)]
+    source = source_identity(dict(profiles)[index])
+    outputs = output_sources(scene)
+    rigs = {kind: find_scene_rig(scene, kind) for kind in ("camera", "light")}
+    rigs.update({f"{STUDIO_CAMERA_PART}:{uid}": pair for uid, pair in studio_camera_rigs(scene).items()})
+    for kind, pair in rigs.items():
+        if not pair or "mmd_bridge_scale" not in pair[0]:
+            continue
+        parts = {kind}
+        if kind == "camera":
+            parts.update(("focus", "aperture", "projection"))
+        # The last writer can be a one-time import with no linked profile.
+        if outputs.get(kind, {}).get("source") != source:
+            continue
+        for i, profile in profiles:
+            if i == index or not profile.filepath:
+                continue
+            record = read_scene_record(profile, source_identity(profile)) or {}
+            if parts.intersection(record.get("parts", {})):
+                owners[pair[0]].add(title(profile))
+        if any(outputs[p].get("source") != source for p in parts if p in outputs):
+            owners[pair[0]].add("another source")
+        yield pair[0], (pair[1], parts)
+
+
 def unlink_plan(scene, index):
-    """Return the deletion set and a model/accessory summary for the dialog."""
+    objects, summary, _ = _unlink_plan(scene, index)
+    return objects, summary
+
+
+def _unlink_plan(scene, index):
     models, keys = set(), set()
     owners, key_owners = defaultdict(set), defaultdict(set)
     fx = getattr(scene, "ninesync_fx", None)
@@ -169,8 +204,9 @@ def unlink_plan(scene, index):
             if key in key_owners:
                 owners[obj].update(key_owners[key])
 
-    if not models and not accessories:
-        return set(), []
+    rigs = dict(_project_rigs(scene, index, owners))
+    if not models and not accessories and not rigs:
+        return set(), [], {}
 
     # Blender's Object.users_scene and children_recursive each scan the file.
     # Index once per plan, including a fresh check on confirmation.
@@ -182,9 +218,11 @@ def unlink_plan(scene, index):
     others = [(other.name, set(other.objects)) for other in bpy.data.scenes if other != scene]
     fx_objects = set(collection.objects) if accessories else set()
     result, summary = set(), []
-    for root in sorted(models | accessories, key=lambda obj: obj.name.casefold()):
+    for root in sorted(models | accessories | rigs.keys(), key=lambda obj: obj.name.casefold()):
         group = {root}
-        if root in accessories:
+        if root in rigs:
+            group.add(rigs[root][0])
+        elif root in accessories:
             group.update(child for child in _descendants(root, children) if child in fx_objects)
         elif getattr(root, "mmd_type", "") == "ROOT":
             group.update(_model_parts(root, children))
@@ -198,11 +236,29 @@ def unlink_plan(scene, index):
         else:
             result.update(group)
         summary.append((root.name, reason))
-    return result, summary
+    return result, summary, rigs
 
 
 def unlink(scene, index, *, delete_objects=False):
-    objects = unlink_plan(scene, index)[0] if delete_objects else ()
+    objects = set()
+    if delete_objects:
+        from .rigs import remove_rig
+        from .sync_state import output_sources
+
+        objects, _, rigs = _unlink_plan(scene, index)
+        outputs = output_sources(scene)
+        for root, (child, parts) in rigs.items():
+            if root not in objects:
+                continue
+            objects.difference_update((root, child))
+            collections = list(root.users_collection)
+            if remove_rig(scene, root):
+                for part in parts:
+                    outputs.pop(part, None)
+                for collection in collections:
+                    if collection.get("ninesync_collection") and not collection.objects and not collection.children:
+                        bpy.data.collections.remove(collection)
+        scene.ninesync_output_sources = json.dumps(outputs)
     if index >= 0:
         scene.ninesync_projects.remove(index)
     else:

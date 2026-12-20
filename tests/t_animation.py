@@ -1,4 +1,5 @@
 import importlib
+import json
 import logging
 import math
 import os
@@ -429,6 +430,33 @@ with patch.object(bpy.types.Object, "mmd_type", property(lambda obj: obj.get("ri
         checks.check(kind + " cleanup keeps unrelated children",
                      core.sync.rigs.remove_rig(scene, root) and prop.name in scene.objects and prop.parent is None
                      and "Synced " + kind not in scene.objects)
+
+    projects = core.sync.projects
+    settings = scene.mmd_bridge
+    settings.filepath = "rigs.pmm"
+    source = core.sync.plan.source_identity(settings)
+    scene.ninesync_output_sources = json.dumps({k: {"source": source} for k in ("camera", "light")})
+    for kind, name, data in (("CAMERA", "MMD_Camera", bpy.data.cameras.new("Project camera")),
+                             ("LIGHT", "MMD_Sun", bpy.data.lights.new("Project sun", "SUN"))):
+        collection = core.sync.rigs.ensure_collection(scene, name)
+        root = bpy.data.objects.new("Project " + kind, None)
+        root["rig_kind"] = kind
+        root["mmd_bridge_scale"] = 1.0
+        target = bpy.data.objects.new("Child " + kind, data)
+        target.parent = root
+        for obj in (root, target):
+            collection.objects.link(obj)
+    other.collection.objects.link(target)
+    checks.check("unlink preview protects shared sun",
+                 dict(projects.unlink_plan(scene, -1)[1])["Project LIGHT"].startswith("Shared with"))
+    other.collection.objects.unlink(target)
+    checks.check("rig-only project previews both deletions",
+                 dict(projects.unlink_plan(scene, -1)[1]) == {"Project CAMERA": "", "Project LIGHT": ""})
+    projects.unlink(scene, -1, delete_objects=True)
+    checks.check("unlink removes controllers, camera and sun data and ownership",
+                 "Project CAMERA" not in scene.objects and "Project LIGHT" not in scene.objects
+                 and "Project camera" not in bpy.data.cameras and "Project sun" not in bpy.data.lights
+                 and not json.loads(scene.ninesync_output_sources or "{}"))
 
 core.unregister()
 checks.finish()

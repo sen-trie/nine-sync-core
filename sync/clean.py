@@ -22,7 +22,7 @@ from ..common.constants import (
     UV_KEY_PREFIX,
 )
 from ..common.logger import log
-from ..common.scene_utils import find_rig_root, find_scene_collection
+from ..common.scene_utils import find_scene_collection
 from .audio import sequence_strips
 from .rigging.early_ik import remove_early_ik
 from .ik import restore_ik_influence
@@ -167,13 +167,11 @@ def clean_camera_light(scene, counts):
         collection = find_scene_collection(scene, name)
         if collection is None:
             continue
-        for mmd_type in ("CAMERA", "LIGHT"):
-            root = find_rig_root(collection, mmd_type)
-            while root is not None:
-                if not remove_rig(scene, root):
-                    break
+        roots = [obj for obj in collection.all_objects
+                 if obj.type == "EMPTY" and getattr(obj, "mmd_type", "") in {"CAMERA", "LIGHT"}]
+        for root in roots:
+            if remove_rig(scene, root):
                 counts["rigs"] += 1
-                root = find_rig_root(collection, mmd_type)
         if not collection.objects and not collection.children:
             bpy.data.collections.remove(collection)
     studio_collection = find_scene_collection(scene, STUDIO_CAMERA_COLLECTION)

@@ -168,7 +168,7 @@ class NineSyncUnlinkPreview(PropertyGroup):
     notice: StringProperty()
     delete_objects: BoolProperty(
         name="Delete linked objects",
-        description="Remove exclusive models and accessories. Shared objects and source files are kept")
+        description="Remove exclusive models, accessories, camera and light rigs. Shared objects and source files are kept")
     active_item: IntProperty(default=-1)
 
 
@@ -257,6 +257,8 @@ class NINESYNC_OT_unlink_project(ProjectEntry, Operator):
             item.name, item.keep = name, bool(reason)
             item.label = f"Keep {name} ({reason[0].lower() + reason[1:]})" if reason else f"Delete {name}"
             item.icon = "ARMATURE_DATA"
+            if obj and getattr(obj, "mmd_type", "") in {"CAMERA", "LIGHT"}:
+                item.icon = "CAMERA_DATA" if obj.mmd_type == "CAMERA" else "LIGHT_DATA"
             if obj and obj.get("mmd_bridge_accessory") is not None:
                 item.icon = "SHADERFX" if obj.get("mme_fx") else "MESH_DATA"
         others = {title(p) for i, p in profiles(context.scene) if i != self.index}
