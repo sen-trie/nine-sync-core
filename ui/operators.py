@@ -170,6 +170,7 @@ class NINESYNC_OT_one_click_setup(SetupChoices, DriverOperator, Operator):
         # Only a drop or an explicit path bypasses the shared project picker.
         self._interactive = True
         if self.filepath and os.path.isfile(bpy.path.abspath(self.filepath)):
+            self._review_cursor = (event.mouse_x, event.mouse_y)
             return self.execute(context)
         # Blender otherwise pre-fills the import field with the .blend filename.
         folder = os.path.dirname(bpy.data.filepath) or os.path.expanduser("~")
@@ -191,7 +192,19 @@ class NINESYNC_OT_one_click_setup(SetupChoices, DriverOperator, Operator):
         if not os.path.isfile(path):
             self.report({"ERROR"}, "Project file not found")
             return {"CANCELLED"}
+        # Near a window edge Blender can shift the footer under the pointer.
+        # Reopen review if a file-picker double-click reached Import.
+        if self.reviewed and self.review_deadline and time.monotonic() < float(self.review_deadline):
+            self.reviewed = ""
+            for items in (self.models, self.accessories, self.effects):
+                items.clear()
+            interactive = True
         if interactive and not self.reviewed:
+            # File selection and early confirmation arrive via execute without
+            # an event. Get the current pointer in the destination window.
+            if not hasattr(self, "_review_cursor"):
+                bpy.ops.ninesync.one_click_setup("INVOKE_DEFAULT", filepath=path)
+                return {"CANCELLED"}
             try:
                 stamp = os.stat(path).st_mtime_ns
                 project = read_project_file(path)

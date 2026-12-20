@@ -58,6 +58,11 @@ with tempfile.TemporaryDirectory() as tmp, patch.object(core.ui.operators, "mmd_
     scene.timeline_markers.clear()
 
 ui = core.ui.setup_review
+checks.check("review follows the pointer when expansion fits", ui.review_anchor_y(650, 1080, 1) == 650)
+checks.check("low pointer leaves expansion room without pinning to the top",
+             500 < ui.review_anchor_y(215, 815, 1) < 600)
+checks.check("review position respects UI scale and short windows",
+             ui.review_anchor_y(215, 1200, 1.5) == 810 and ui.review_anchor_y(215, 480, 1) == 479)
 path = str(Path(core.__file__).parent / "assets" / "kagamine.pmm")
 project = core.project_readers.read_project_file(path)
 accessory = core.pmm.PmmAccessory()
@@ -121,8 +126,8 @@ labels = [call.kwargs["text"] for call in picker.layout.column.return_value.labe
 checks.check("picker lists all four applications",
              all(any(app in label for label in labels) for app in ("MikuMikuDance", "MikuMikuStudio", "MMDX12", "nanoem")))
 picker.filepath = path
-setup.invoke(picker, context, None)
-checks.check("a dropped project goes directly to review", picker.execute.called)
+setup.invoke(picker, context, SimpleNamespace(mouse_x=240, mouse_y=180))
+checks.check("a dropped project goes directly to review", picker.execute.called and picker._review_cursor == (240, 180))
 checks.check("linking remains the import default", setup_props["link_syncer"].default)
 settings.filepath = "previous.pmm"
 settings.status = "previous status"

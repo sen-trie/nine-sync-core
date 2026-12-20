@@ -1,6 +1,7 @@
 """Transient Import Project choices. Only confirmation writes scene settings."""
 import os
 import textwrap
+from time import monotonic
 from types import SimpleNamespace
 
 import bpy
@@ -24,6 +25,14 @@ FX_MISSING = "Install NineSync FX to import accessories and effects."
 FX_LEGACY = "Older FX will use its existing accessory and effect settings."
 MISSING_MODEL = "Model file not found. This model will be skipped during import."
 LIST_ROWS = 6
+
+
+def review_anchor_y(mouse_y, height, scale):
+    # Blender places the top just above the pointer. Allow for the six-row
+    # list, model controls, expanded options and footer near the bottom.
+    return min(height - 1, max(mouse_y, round(540 * scale)))
+
+
 SETUP_TABS = {
     notice: [("models", "Models", ""), ("accessories", "Accessories", ""), ("effects", "MME Effects", notice)]
     for notice in ("", FX_MISSING, FX_LEGACY)
@@ -366,6 +375,7 @@ class SetupChoices(ImportOptions):
     sync_light: BoolProperty(name="Light", options={"SKIP_SAVE"})
     sync_audio: BoolProperty(name="Audio", options={"SKIP_SAVE"})
     summary: StringProperty(options={"HIDDEN", "SKIP_SAVE"})
+    review_deadline: StringProperty(options={"HIDDEN", "SKIP_SAVE"})
     reviewed: StringProperty(options={"HIDDEN", "SKIP_SAVE"})
     fx_notice: StringProperty(options={"HIDDEN", "SKIP_SAVE"})
     tab: EnumProperty(items=setup_tabs, options={"SKIP_SAVE"}, update=tab_changed)
@@ -381,7 +391,19 @@ class SetupChoices(ImportOptions):
         self.filepath = path
         self.reviewed = review_token(stamp, fx_provider())
         populate(self, context.scene, project, path)
-        return context.window_manager.invoke_popup(self, width=560)
+        self.review_deadline = str(monotonic() + context.preferences.inputs.mouse_double_click_time / 1000)
+        # Leave room for expansion even when the picker closed near the
+        # bottom edge. Blender captures the popup origin during invoke.
+        window = context.window
+        x, y = self._review_cursor
+        anchor_y = review_anchor_y(y, window.height, context.preferences.system.ui_scale)
+        if anchor_y == y:
+            return context.window_manager.invoke_popup(self, width=560)
+        window.cursor_warp(x, anchor_y)
+        try:
+            return context.window_manager.invoke_popup(self, width=560)
+        finally:
+            window.cursor_warp(x, y)
 
     def check(self, context):
         # Refresh the active tab, probe details and confirmation choices together.
@@ -399,6 +421,10 @@ class SetupChoices(ImportOptions):
             return
         layout = self.layout
         header = layout.column(align=True)
+        heading = header.row()
+        heading.emboss = "NONE"
+        heading.label(text="Import Project")
+        header.separator(type="LINE")
         title = header.row()
         title.alignment = "LEFT"
         title.prop(self, "show_path", text=os.path.basename(self.filepath), icon="FILE", emboss=False, translate=False)
@@ -479,14 +505,17 @@ class SetupChoices(ImportOptions):
         buttons = actions.split(factor=0.5)
         buttons.ui_units_x = 15
         buttons.operator_context = "EXEC_DEFAULT"
+        # A default confirm button anchors Blender's popup to the footer.
+        # Neither single-button template should claim that anchor.
         buttons.column().template_popup_confirm(
             "ninesync.close_popup", text="Cancel", cancel_text="", cancel_default=True)
         primary = buttons.column()
         primary.enabled = not duplicate
-        primary.active_default = True
-        confirm = primary.template_popup_confirm(self.bl_idname, text="Import Project", cancel_text="")
+        confirm = primary.template_popup_confirm(
+            self.bl_idname, text="Import Project", cancel_text="", cancel_default=True)
         confirm.filepath = self.filepath
         confirm.reviewed = self.reviewed
+        confirm.review_deadline = self.review_deadline
         confirm.link_syncer = self.link_syncer
         confirm.sync_camera = self.sync_camera
         confirm.sync_light = self.sync_light
